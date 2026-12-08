@@ -1,0 +1,18 @@
+[package]
+name = "gpui-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A tokio runtime beside GPUI's executor, as Zed's gpui_tokio, for gpui-fast"
+
+[lints]
+workspace = true
+
+[lib]
+name = "gpui_tokio"
+
+[dependencies]
+gpui.workspace = true
+tokio.workspace = true

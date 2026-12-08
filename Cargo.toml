@@ -1,0 +1,54 @@
+[workspace]
+members = [
+    # tokio beside GPUI's own executor (as Zed's `gpui_tokio`): async network code from the UI.
+    "crates/gpui-tokio",
+    # Postman's files as they are: collections v2.0/v2.1, environments, `{{variables}}`.
+    "crates/postman-collection",
+    # Sends a request and runs its scripts (`pm.*`), with no UI.
+    "crates/rest-engine",
+    # The desktop app (GPUI Fast).
+    "rest-manager",
+]
+default-members = ["rest-manager"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+gpui-tokio = { path = "crates/gpui-tokio" }
+postman-collection = { path = "crates/postman-collection" }
+rest-engine = { path = "crates/rest-engine" }
+
+# GPUI Fast (longbridge/gpui-fast): Zed's GPUI with retained views and cached scroll layers, under
+# its own name; pinned to the build gcp-log-explorer and trnzt-admin are tested with.
+gpui = { package = "gpui-fast", version = "=0.1.13" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.13" }
+
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "multipart", "cookies", "http2", "macos-system-configuration"] }
+# The scripts' JavaScript: an engine in Rust, no node and no web view.
+boa_engine = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+base64 = "0.22"
+dirs = "5"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# The UI's dependencies are built optimized in debug builds too: GPUI lays out and paints every
+# frame, and an unoptimized build of it is not what people will run.
+[profile.dev.package."*"]
+opt-level = 2
