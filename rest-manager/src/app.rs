@@ -243,8 +243,25 @@ impl Workspace {
         for (path, mut data) in collections {
             data.number(&mut this.next_id);
             let id = this.id();
-            if this.settings.expanded.contains(&file_name(&path)) {
-                this.expanded.insert(id);
+            let file = file_name(&path);
+            for entry in &this.settings.expanded {
+                if *entry == file {
+                    this.expanded.insert(id);
+                } else if let Some(place) = entry.strip_prefix(&file).and_then(|rest| rest.strip_prefix("//")) {
+                    // The folder at that place, if the file still has one there.
+                    let mut items = Some(data.item.as_slice());
+                    let mut found = None;
+                    for index in place.split('/').map(str::parse::<usize>) {
+                        found = index.ok().and_then(|index| items?.get(index)).filter(|item| item.item.is_some());
+                        items = found.and_then(|item| item.item.as_deref());
+                        if found.is_none() {
+                            break;
+                        }
+                    }
+                    if let Some(folder) = found {
+                        this.expanded.insert(folder.uid);
+                    }
+                }
             }
             this.collections.push(Coll { id, path, data });
         }
@@ -431,7 +448,26 @@ impl Workspace {
                 saved.push(entry);
             }
         }
-        let expanded: Vec<String> = self.collections.iter().filter(|c| self.expanded.contains(&c.id)).map(|c| file_name(&c.path)).collect();
+        // A collection by its file's name, a folder by that and its place in the tree: `file//0/3`.
+        fn folders(items: &[postman_collection::Item], open: &HashSet<u64>, trail: &mut Vec<usize>, file: &str, out: &mut Vec<String>) {
+            for (index, item) in items.iter().enumerate() {
+                let Some(children) = &item.item else { continue };
+                trail.push(index);
+                if open.contains(&item.uid) {
+                    out.push(format!("{file}//{}", trail.iter().map(usize::to_string).collect::<Vec<_>>().join("/")));
+                }
+                folders(children, open, trail, file, out);
+                trail.pop();
+            }
+        }
+        let mut expanded: Vec<String> = Vec::new();
+        for c in &self.collections {
+            let file = file_name(&c.path);
+            if self.expanded.contains(&c.id) {
+                expanded.push(file.clone());
+            }
+            folders(&c.data.item, &self.expanded, &mut Vec::new(), &file, &mut expanded);
+        }
         if self.settings.tabs != saved || self.settings.active != active || self.settings.expanded != expanded {
             self.settings.tabs = saved;
             self.settings.active = active;
