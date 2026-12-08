@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 postman-collection.workspace = true
 rest-engine.workspace = true
+migrate.workspace = true
 gpui-tokio.workspace = true
 # GPUI Fast: see the workspace manifest. wgpu renders on Linux.
 gpui.workspace = true

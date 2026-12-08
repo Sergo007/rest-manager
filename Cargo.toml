@@ -6,6 +6,8 @@ members = [
     "crates/postman-collection",
     # Sends a request and runs its scripts (`pm.*`), with no UI.
     "crates/rest-engine",
+    # Brings collections and environments over from other programs: Postman's account today.
+    "crates/migrate",
     # The desktop app (GPUI Fast).
     "rest-manager",
 ]
@@ -23,6 +25,7 @@ publish = false
 gpui-tokio = { path = "crates/gpui-tokio" }
 postman-collection = { path = "crates/postman-collection" }
 rest-engine = { path = "crates/rest-engine" }
+migrate = { path = "crates/migrate" }
 
 # GPUI Fast (longbridge/gpui-fast): Zed's GPUI with retained views and cached scroll layers, under
 # its own name; pinned to the build gcp-log-explorer and trnzt-admin are tested with.

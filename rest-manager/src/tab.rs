@@ -1108,11 +1108,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A new environment, or the copy of one.
+    /// A new environment, or one brought from elsewhere, under a file of its own.
     pub fn new_environment(&mut self, name: &str, from: Option<Environment>) -> u64 {
         let mut data = from.unwrap_or_else(|| Environment::new(name));
         data.name = name.to_string();
-        data.id = None;
         let path = crate::store::environment_path(name);
         let _ = crate::store::write(&path, &data.to_json());
         let id = self.id();

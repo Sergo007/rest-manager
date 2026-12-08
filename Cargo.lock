@@ -3807,6 +3807,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "migrate"
+version = "0.1.0"
+dependencies = [
+ "postman-collection",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5556,6 +5566,7 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-platform",
  "gpui-tokio",
+ "migrate",
  "postman-collection",
  "rest-engine",
  "serde",

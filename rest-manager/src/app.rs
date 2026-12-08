@@ -23,7 +23,7 @@ use std::time::Duration;
 
 actions!(
     rest_manager,
-    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, ToggleConsole, FocusUrl, Import]
+    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, ToggleConsole, FocusUrl, Import, MigratePostman]
 );
 
 /// Something a click does.
@@ -121,6 +121,9 @@ pub struct Workspace {
     pub dropdown: Option<Dropdown>,
     pub palette: Option<Palette>,
     pub prompt: Option<Prompt>,
+    /// The open prompt's answer is shown as dots, and forgotten once given.
+    pub prompt_secret: bool,
+    pub migration: Option<crate::migration::Migration>,
     pub toasts: Vec<Toast>,
     pub next_id: u64,
     _subscriptions: Vec<Subscription>,
@@ -210,6 +213,8 @@ impl Workspace {
             dropdown: None,
             palette: None,
             prompt: None,
+            prompt_secret: false,
+            migration: None,
             toasts: Vec::new(),
             next_id: 0,
             settings,
@@ -236,6 +241,9 @@ impl Workspace {
         this.restore_tabs(window, cx);
         // A debug build sends the open request at once when asked to: a check of the whole path
         // (scripts, request, answer) that needs no hand on the mouse.
+        if let (true, Ok(key)) = (cfg!(debug_assertions), std::env::var("REST_MANAGER_MIGRATE_ON_START")) {
+            this.migrate_postman(key, cx);
+        }
         if cfg!(debug_assertions) && std::env::var_os("REST_MANAGER_SEND_ON_START").is_some() {
             this.send_active(cx);
         }
@@ -268,6 +276,11 @@ impl Workspace {
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.tabs.iter().any(|tab| tab.sending.is_some()) {
             self.drain_logs();
+            cx.notify();
+        }
+        if self.migration.is_some() {
+            self.drain_migration(cx);
+            self.tree_stale = true;
             cx.notify();
         }
     }
@@ -468,6 +481,7 @@ impl Workspace {
     /// Asks, with the answer's field filled in already (a name to change).
     pub fn ask_with(&mut self, prompt: Prompt, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.dropdown = None;
+        self.prompt_secret = false;
         self.set_text("prompt", answer, cx);
         if prompt.asks {
             self.focus_field("prompt", window, cx);
@@ -481,6 +495,12 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Asks for something that is not shown as it is typed.
+    pub fn ask_secret(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_with(prompt, "", window, cx);
+        self.prompt_secret = true;
+    }
+
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
         let typed = self.text("prompt");
@@ -489,6 +509,11 @@ impl Workspace {
             return;
         }
         window.focus(&self.focus, cx);
+        if self.prompt_secret {
+            // A key is not left in the field for the next prompt to find.
+            self.set_text("prompt", "", cx);
+            self.prompt_secret = false;
+        }
         (prompt.on_ok)(self, typed, window, cx);
         cx.notify();
     }
@@ -499,6 +524,10 @@ impl Workspace {
             self.dropdown = None;
         } else if self.prompt.is_some() {
             self.prompt = None;
+            if self.prompt_secret {
+                self.set_text("prompt", "", cx);
+                self.prompt_secret = false;
+            }
         } else {
             self.palette = None;
         }
@@ -671,6 +700,7 @@ impl Workspace {
             }
         }));
         add("Import Postman collections and environments…", "Files", "upload", run(|this, _, cx| this.import_dialog(cx)));
+        add("Migrate everything from a Postman account…", "Files", "download", run(|this, window, cx| this.ask_postman_key(window, cx)));
         add("New collection", "Files", "box", run(|this, window, cx| this.ask_new_collection(window, cx)));
         add("New environment", "Files", "globe", run(|this, window, cx| this.ask_new_environment(window, cx)));
         add("Edit the global variables", "Files", "globe", run(|this, window, cx| this.open_environment(None, window, cx)));
@@ -949,6 +979,18 @@ impl Workspace {
                         .child(if sending == 1 { "Sending a request".to_string() } else { format!("Sending {sending} requests") }),
                 )
             })
+            .children(self.migration.as_ref().map(|migration| {
+                small("migration")
+                    .text_color(t.accent)
+                    .child(ui::spinning("refresh", 11., t.accent, "migration-spin"))
+                    .child(if migration.total == 0 {
+                        format!("Migrating from {}: listing the account…", migration.source)
+                    } else {
+                        format!("Migrating from {}: {} of {}", migration.source, migration.done, migration.total)
+                    })
+                    .tooltip(ui::tip("Click to stop; what was brought is kept"))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_migration(cx)))
+            }))
             .child(div().flex_1())
             .child(
                 small("verify")
@@ -1174,7 +1216,7 @@ impl Workspace {
             self.input(
                 "prompt",
                 "",
-                Input { width: Some(388.), on_enter: Some(run(|this, window, cx| this.answer(window, cx))), ..Default::default() },
+                Input { width: Some(388.), mask: self.prompt_secret, on_enter: Some(run(|this, window, cx| this.answer(window, cx))), ..Default::default() },
                 window,
                 cx,
             )
@@ -1345,6 +1387,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleConsole, _, cx| this.toggle_console(cx)))
             .on_action(cx.listener(|this, _: &Import, _, cx| this.import_dialog(cx)))
+            .on_action(cx.listener(|this, _: &MigratePostman, window, cx| this.ask_postman_key(window, cx)))
             .on_action(cx.listener(|this, _: &FocusUrl, window, cx| {
                 if let Some(key) = this.tab().filter(|tab| tab.target.is_request()).map(|tab| tab.key("url")) {
                     this.focus_field(&key, window, cx);

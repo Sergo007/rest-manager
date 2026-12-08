@@ -177,7 +177,7 @@ impl Workspace {
     }
 
     /// Takes a collection in, under a file of its own.
-    fn add_collection(&mut self, mut data: Collection) -> u64 {
+    pub fn add_collection(&mut self, mut data: Collection) -> u64 {
         if data.info.name.trim().is_empty() {
             data.info.name = "Untitled collection".into();
         }
@@ -504,7 +504,9 @@ impl Workspace {
                     }
                     "edit" => this.open_environment(Some(env), window, cx),
                     "duplicate" => {
-                        let (name, data) = (format!("{} copy", found.data.name), found.data.clone());
+                        let (name, mut data) = (format!("{} copy", found.data.name), found.data.clone());
+                        // A copy is an environment of its own.
+                        data.id = None;
                         this.new_environment(&name, Some(data));
                         cx.notify();
                     }
@@ -720,8 +722,8 @@ fn collections(this: &mut Workspace, width: f32, window: &mut Window, cx: &mut C
         .py(px(8.))
         .child(filter)
         .child(
-            ui::icon_button("import", "upload", "Import Postman collections and environments", Tone::Neutral, &t)
-                .on_click(cx.listener(|this, _, _, cx| this.import_dialog(cx))),
+            ui::icon_button("import", "upload", "Import files, or migrate a whole Postman account", Tone::Neutral, &t)
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| this.import_menu(event.position(), window, cx))),
         )
         .child(
             ui::icon_button("new-collection", "plus", "New collection", Tone::Neutral, &t)
@@ -731,7 +733,8 @@ fn collections(this: &mut Workspace, width: f32, window: &mut Window, cx: &mut C
         return div().flex().flex_col().flex_1().min_h_0().child(tools).child(
             ui::empty("box", "No collections yet", "Import the JSON files Postman exports, or drop them here.", &t).child(
                 div().pt(px(8.)).child(
-                    ui::button("import-first", "Import…", ui::Kind::Primary, &t).on_click(cx.listener(|this, _, _, cx| this.import_dialog(cx))),
+                    ui::button("import-first", "Import or migrate…", ui::Kind::Primary, &t)
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| this.import_menu(event.position(), window, cx))),
                 ),
             ),
         );

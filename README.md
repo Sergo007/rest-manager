@@ -33,6 +33,10 @@ roundtrip file.json` checks that for a file.
 
 - **Import**: the sidebar's button, ⌘O, files dropped on the window, or named on the command line. Collections,
   environments and globals are told apart by what they hold. **Export** from a collection's or environment's menu.
+- **Migrate from Postman**: the import button's menu, the File menu or ⌘K → "Migrate everything from a Postman
+  account…". Paste an API key (Postman → Settings → API keys); every collection and environment of every workspace
+  the key sees is copied, and what is here already is not fetched twice. The key is used for that run and kept
+  nowhere. Postman's API gives only the initial values of variables.
 - **Collections tree**: folders, requests with their methods; filter by name or address; right-click (or `…`) to add
   a request or folder, rename, duplicate, delete, open the settings.
 - **⌘K**: find any request of any collection by name, or run a command.
@@ -83,10 +87,12 @@ crates/
   gpui-tokio/           a tokio runtime beside GPUI's executor (from gcp-log-explorer)
   postman-collection/   the files: collections, environments, addresses, {{variables}}; no network, no UI
   rest-engine/          sends a request and runs its scripts (reqwest, Boa); src/prelude.js is the pm object
+  migrate/              brings a whole account over from another program: Postman's API today, a module a source
 rest-manager/           the desktop app
   src/
     app.rs        state, title bar, tabs, console, palette, status bar
     sidebar.rs    the tree, environments, history; import and export
+    migration.rs  migrating an account from inside the app
     tab.rs        a tab: what is edited, saving it, sending it
     request.rs    a tab's page; response.rs what came back
     code_edit.rs  the editor of many lines (bodies, scripts, responses)
@@ -94,5 +100,5 @@ rest-manager/           the desktop app
     widgets.rs, ui.rs, theme.rs, line_edit.rs, scrollbar.rs, selectable.rs   from gcp-log-explorer
 ```
 
-The two crates without UI can be used on their own, from any tokio runtime.
+The crates without UI can be used on their own, from any tokio runtime.
 A debug build started with `REST_MANAGER_SEND_ON_START=1` sends the open request at once: a check without the mouse.

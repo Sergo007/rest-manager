@@ -22,6 +22,8 @@ pub struct Input {
     pub mono: bool,
     /// Shown, selectable by nothing, never edited.
     pub readonly: bool,
+    /// Shown as dots: a key, a password.
+    pub mask: bool,
     /// No box: the field sits inside something that draws one (the palette, a select's filter).
     pub bare: bool,
     pub icon: Option<&'static str>,
@@ -100,7 +102,7 @@ impl Workspace {
         // How many characters fit: the box's inner width over the average advance of the font.
         let inner = o.width.unwrap_or(260.) - if o.bare { 0. } else { 18. } - if o.icon.is_some() { 20. } else { 0. };
         field.edit.show((inner / if o.mono { 7.9 } else { 6.9 }).max(4.) as usize);
-        let content = line_edit::content(&field.edit, &t, focused, false, placeholder.to_string().into());
+        let content = line_edit::content(&field.edit, &t, focused, o.mask, placeholder.to_string().into());
         let handle = field.focus.clone();
         let base = div()
             .id(gpui::ElementId::Name(format!("input-{key}").into()))
