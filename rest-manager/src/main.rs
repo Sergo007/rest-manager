@@ -50,6 +50,7 @@ fn menus() -> Vec<Menu> {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Find a Request or Command…", app::CommandPalette),
+                MenuItem::action("Search the Open Tabs…", app::SearchTabs),
                 MenuItem::action("Toggle Sidebar", app::ToggleSidebar),
                 MenuItem::action("Toggle Console", app::ToggleConsole),
                 MenuItem::separator(),

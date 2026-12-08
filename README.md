@@ -40,6 +40,7 @@ roundtrip file.json` checks that for a file.
 - **Collections tree**: folders, requests with their methods; filter by name or address; right-click (or `…`) to add
   a request or folder, rename, duplicate, delete, open the settings.
 - **⌘K**: find any request of any collection by name, or run a command.
+- **⇧⌘A**, or the ⌄ at the end of the tab bar: the open tabs as a list, narrowed as you type.
 - **Request**: method, address with `{{variables}}` and `:path` variables (their values filled in under the field),
   query parameters kept in step with the address, headers, authorization (inherit, none, Bearer, Basic, API key),
   body (raw with a language, form-data with files, x-www-form-urlencoded, binary, GraphQL), description.
@@ -66,6 +67,7 @@ roundtrip file.json` checks that for a file.
 | ⌘S | Save the tab to its collection |
 | ⌘T, ⌘N / ⌘W / Ctrl+Tab | New request, close tab, next tab |
 | ⌘K, ⌘P | Find a request, run a command |
+| ⇧⌘A | Search the open tabs |
 | ⌘L | Edit the address |
 | ⌘B / ⌘J | Sidebar, console |
 | ⌘O | Import |

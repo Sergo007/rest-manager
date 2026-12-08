@@ -23,7 +23,7 @@ use std::time::Duration;
 
 actions!(
     rest_manager,
-    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, ToggleConsole, FocusUrl, Import, MigratePostman]
+    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, ToggleConsole, FocusUrl, Import, MigratePostman, SearchTabs]
 );
 
 /// Something a click does.
@@ -63,6 +63,20 @@ pub struct Field {
 
 pub struct Palette {
     pub index: usize,
+    /// It lists the open tabs, under the tab bar's end, instead of the commands.
+    pub tabs: bool,
+}
+
+/// A row of the palette.
+pub struct Entry {
+    pub title: SharedString,
+    pub group: SharedString,
+    pub icon: &'static str,
+    /// A request's method, written in place of the icon.
+    pub method: Option<SharedString>,
+    /// The tab has changes that are not saved.
+    pub dirty: bool,
+    pub run: Run,
 }
 
 /// A question over the window: a name to type, or something to confirm.
@@ -103,6 +117,9 @@ pub struct Workspace {
     pub clients: Arc<Clients>,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    pub tab_scroll: gpui::ScrollHandle,
+    /// The tab the bar was last scrolled to: another one becoming active is brought into sight.
+    pub tab_shown: Option<u64>,
     pub sidebar_open: bool,
     pub side: Side,
     /// The collections and folders whose content the tree shows, by id.
@@ -198,6 +215,8 @@ impl Workspace {
             clients: Arc::default(),
             tabs: Vec::new(),
             active: 0,
+            tab_scroll: gpui::ScrollHandle::new(),
+            tab_shown: None,
             sidebar_open: true,
             side: Side::Collections,
             expanded: HashSet::new(),
@@ -243,6 +262,9 @@ impl Workspace {
         // (scripts, request, answer) that needs no hand on the mouse.
         if let (true, Ok(key)) = (cfg!(debug_assertions), std::env::var("REST_MANAGER_MIGRATE_ON_START")) {
             this.migrate_postman(key, cx);
+        }
+        if cfg!(debug_assertions) && std::env::var_os("REST_MANAGER_TABS_ON_START").is_some() {
+            this.open_tab_list(window, cx);
         }
         if cfg!(debug_assertions) && std::env::var_os("REST_MANAGER_SEND_ON_START").is_some() {
             this.send_active(cx);
@@ -662,35 +684,84 @@ impl Workspace {
     // The palette
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = Some(Palette { index: 0 });
+        self.open_palette_as(false, window, cx);
+    }
+
+    /// The open tabs, to find one among many by name.
+    pub fn open_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_as(true, window, cx);
+    }
+
+    fn open_palette_as(&mut self, tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dropdown = None;
+        self.palette = Some(Palette { index: if tabs { self.active } else { 0 }, tabs });
         self.set_text("palette", "", cx);
         self.focus_field("palette", window, cx);
         cx.notify();
     }
 
     /// What the palette offers for the typed text: the commands, and every request by name.
-    fn palette_commands(&self) -> Vec<(SharedString, SharedString, &'static str, Run)> {
+    fn palette_commands(&self) -> Vec<Entry> {
         let query = self.text("palette").to_lowercase();
         let words: Vec<&str> = query.split_whitespace().collect();
         let matches = |title: &str, group: &str| {
             let (title, group) = (title.to_lowercase(), group.to_lowercase());
             words.iter().all(|word| title.contains(word) || group.contains(word))
         };
-        let mut all: Vec<(SharedString, SharedString, &'static str, Run)> = Vec::new();
+        let closing = |action: Run| {
+            run(move |this, window, cx| {
+                this.palette = None;
+                window.focus(&this.focus, cx);
+                action(this, window, cx);
+            })
+        };
+        if self.palette.as_ref().is_some_and(|palette| palette.tabs) {
+            return self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(_, tab)| {
+                    let title = self.tab_name(tab);
+                    let method = tab.target.is_request().then(|| tab.method.clone());
+                    let (group, icon) = match tab.target {
+                        Target::Request { coll, .. } => (self.coll(coll).map(|c| c.data.info.name.clone()).unwrap_or_default(), "route"),
+                        Target::Folder { coll, .. } => (self.coll(coll).map(|c| c.data.info.name.clone()).unwrap_or_default(), "folder"),
+                        Target::Collection { .. } => ("Collection".to_string(), "box"),
+                        Target::Environment { .. } => ("Environment".to_string(), "globe"),
+                        Target::Globals => (String::new(), "globe"),
+                        Target::Scratch => ("Not saved".to_string(), "route"),
+                    };
+                    let id = tab.id;
+                    matches(&format!("{} {title}", method.as_deref().unwrap_or("")), &group).then(|| Entry {
+                        title: title.into(),
+                        group: group.into(),
+                        icon,
+                        method: method.map(|method| method_short(&method).to_string().into()),
+                        dirty: tab.dirty,
+                        // By its id: the list may be narrowed, and so its rows are not the tabs' places.
+                        run: closing(run(move |this, window, cx| {
+                            if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
+                                this.activate(index, window, cx);
+                            }
+                        })),
+                    })
+                })
+                .collect();
+        }
+        let mut all: Vec<Entry> = Vec::new();
         let mut add = |title: &str, group: &str, icon: &'static str, action: Run| {
             if all.len() < 80 && matches(title, group) {
-                all.push((
-                    title.to_string().into(),
-                    group.to_string().into(),
+                all.push(Entry {
+                    title: title.to_string().into(),
+                    group: group.to_string().into(),
                     icon,
-                    run(move |this, window, cx| {
-                        this.palette = None;
-                        window.focus(&this.focus, cx);
-                        action(this, window, cx);
-                    }),
-                ));
+                    method: None,
+                    dirty: false,
+                    run: closing(action),
+                });
             }
         };
+        add("Search the open tabs", "View", "list", run(|this, window, cx| this.open_tab_list(window, cx)));
         add("New request", "Request", "plus", run(|this, window, cx| this.new_request(None, window, cx)));
         add("Send the request", "Request", "send", run(|this, _, cx| this.send_active(cx)));
         add("Save", "Request", "save", run(|this, window, cx| this.save_active(window, cx)));
@@ -840,9 +911,20 @@ impl Workspace {
             )
     }
 
-    fn tab_bar(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn tab_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme;
-        let mut bar = div().id("tab-bar").flex().flex_none().h(px(theme::TABBAR)).bg(t.surface).overflow_x_scroll();
+        // The tab that became active is brought into sight, however it became so.
+        let active = self.tab().map(|tab| tab.id);
+        if active != self.tab_shown {
+            self.tab_shown = active;
+            self.tab_scroll.scroll_to_item(self.active);
+            // A tab that was just added has no place until a frame is drawn: asked again then.
+            cx.on_next_frame(window, |this, _, cx| {
+                this.tab_scroll.scroll_to_item(this.active);
+                cx.notify();
+            });
+        }
+        let mut bar = div().id("tabs").flex().flex_1().min_w_0().h_full().overflow_x_scroll().track_scroll(&self.tab_scroll);
         let tabs: Vec<(SharedString, Target, String, bool, bool)> = self
             .tabs
             .iter()
@@ -917,13 +999,42 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx))),
             );
         }
-        bar.child(
-            div().flex().items_center().px(px(6.)).border_b_1().border_color(t.border_variant).child(
-                ui::icon_button("new-tab", "plus", "New request", Tone::Neutral, &t)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_request(None, window, cx))),
-            ),
-        )
-        .child(div().flex_1().border_b_1().border_color(t.border_variant))
+        let listing = self.palette.as_ref().is_some_and(|palette| palette.tabs);
+        let hint = if cfg!(target_os = "macos") { "Search the open tabs (⇧⌘A)" } else { "Search the open tabs (Ctrl+Shift+A)" };
+        // The buttons stay at the bar's end however many tabs there are.
+        div()
+            .id("tab-bar")
+            .flex()
+            .flex_none()
+            .h(px(theme::TABBAR))
+            .bg(t.surface)
+            .child(bar.child(div().flex_1().border_b_1().border_color(t.border_variant)))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .px(px(6.))
+                    .border_l_1()
+                    .border_b_1()
+                    .border_color(t.border_variant)
+                    .child(
+                        ui::icon_button("new-tab", "plus", "New request", Tone::Neutral, &t)
+                            .on_click(cx.listener(|this, _, window, cx| this.new_request(None, window, cx))),
+                    )
+                    .child(
+                        ui::icon_button("tab-list", "chevron-down", hint, if listing { Tone::Accent } else { Tone::Neutral }, &t).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                if this.palette.as_ref().is_some_and(|palette| palette.tabs) {
+                                    this.escape(window, cx);
+                                } else {
+                                    this.open_tab_list(window, cx);
+                                }
+                            }),
+                        ),
+                    ),
+            )
     }
 
     fn status_bar(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1100,17 +1211,17 @@ impl Workspace {
     }
 
     fn palette_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let index = self.palette.as_ref()?.index;
+        let (index, tabs) = self.palette.as_ref().map(|palette| (palette.index, palette.tabs))?;
         let t = self.theme;
         let commands = self.palette_commands();
         let index = index.min(commands.len().saturating_sub(1));
-        let runs: Vec<Run> = commands.iter().map(|c| c.3.clone()).collect();
+        let runs: Vec<Run> = commands.iter().map(|c| c.run.clone()).collect();
         let count = commands.len();
         let field = self.input(
             "palette",
-            "Find a request by name, or run a command",
+            if tabs { "Search tabs" } else { "Find a request by name, or run a command" },
             Input {
-                width: Some(580.),
+                width: Some(if tabs { 330. } else { 580. }),
                 bare: true,
                 on_enter: Some(run(move |this, window, cx| {
                     if let Some(action) = runs.get(index) {
@@ -1134,8 +1245,23 @@ impl Workspace {
             cx,
         );
         let mut list = div().id("palette-list").flex().flex_col().max_h(px(400.)).overflow_y_scroll().py(px(4.));
-        for (i, (title, group, icon, action)) in commands.into_iter().enumerate() {
+        for (i, Entry { title, group, icon, method, dirty, run: action }) in commands.into_iter().enumerate() {
             let on = i == index;
+            let mark: AnyElement = match method {
+                Some(method) => div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(px(38.))
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::TINY))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(method_colour(&method, &t))
+                    .child(method)
+                    .into_any_element(),
+                None if tabs => div().flex().flex_none().justify_end().w(px(38.)).child(ui::icon(icon, 14., t.muted)).into_any_element(),
+                None => ui::icon(icon, 14., t.muted).into_any_element(),
+            };
             list = list.child(
                 div()
                     .id(SharedString::from(format!("palette-{i}")))
@@ -1152,9 +1278,18 @@ impl Workspace {
                     .text_color(t.text)
                     .when(on, |d| d.bg(t.element_selected))
                     .hover(move |s| s.bg(t.element_hover))
-                    .child(ui::icon(icon, 14., t.muted))
+                    .child(mark)
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(div().flex_none().max_w(px(280.)).truncate().text_size(px(theme::TINY)).text_color(t.placeholder).child(group))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(if tabs { 130. } else { 280. }))
+                            .truncate()
+                            .text_size(px(theme::TINY))
+                            .text_color(t.placeholder)
+                            .child(group),
+                    )
+                    .when(dirty, |d| d.child(div().flex_none().size(px(7.)).rounded_full().bg(t.warning)))
                     .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx))),
             );
         }
@@ -1167,9 +1302,10 @@ impl Workspace {
                 .absolute()
                 .inset_0()
                 .flex()
-                .justify_center()
                 .items_start()
-                .pt(px(90.))
+                // The tabs' list hangs from the button that opens it, at the tab bar's end.
+                .when(tabs, |d| d.justify_end().pt(px(theme::TITLEBAR + theme::TABBAR + 2.)).pr(px(8.)))
+                .when(!tabs, |d| d.justify_center().pt(px(90.)))
                 .occlude()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.palette = None;
@@ -1181,7 +1317,7 @@ impl Workspace {
                         .id("palette")
                         .flex()
                         .flex_col()
-                        .w(px(640.))
+                        .w(px(if tabs { 400. } else { 640. }))
                         .h_auto()
                         .max_h(px(460.))
                         .rounded(px(theme::RADIUS_LARGE))
@@ -1337,7 +1473,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(self.tab_bar(cx))
+            .child(self.tab_bar(window, cx))
             .child(div().flex().flex_col().flex_1().min_h_0().bg(t.editor).child(page))
             .children(console);
         let title_bar = self.title_bar(window, cx);
@@ -1383,6 +1519,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SendRequest, _, cx| this.send_active(cx)))
             .on_action(cx.listener(|this, _: &SaveTab, window, cx| this.save_active(window, cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &SearchTabs, window, cx| this.open_tab_list(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
@@ -1467,6 +1604,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(key("k"), CommandPalette, None),
         KeyBinding::new(key("p"), CommandPalette, None),
         KeyBinding::new(key("shift-p"), CommandPalette, None),
+        KeyBinding::new(key("shift-a"), SearchTabs, None),
         KeyBinding::new(key("b"), ToggleSidebar, None),
         KeyBinding::new(key("j"), ToggleConsole, None),
         KeyBinding::new(key("o"), Import, None),
