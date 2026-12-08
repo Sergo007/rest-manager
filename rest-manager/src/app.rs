@@ -1168,6 +1168,7 @@ impl Workspace {
                 .inset_0()
                 .flex()
                 .justify_center()
+                .items_start()
                 .pt(px(90.))
                 .occlude()
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1228,6 +1229,7 @@ impl Workspace {
                 .inset_0()
                 .flex()
                 .justify_center()
+                .items_start()
                 .pt(px(120.))
                 .bg(t.scrim)
                 .occlude()
