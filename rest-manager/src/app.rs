@@ -127,6 +127,8 @@ pub struct Workspace {
     /// The tree's rows as they are drawn; made again when `tree_stale`.
     pub tree: Vec<crate::sidebar::TreeRow>,
     pub tree_stale: bool,
+    /// The tree's row the pointer is over: it shows its buttons.
+    pub tree_hover: Option<usize>,
     pub tree_list: UniformListScrollHandle,
     pub tree_bar: crate::scrollbar::Scrollbar,
     pub console: CodeEdit,
@@ -222,6 +224,7 @@ impl Workspace {
             expanded: HashSet::new(),
             tree: Vec::new(),
             tree_stale: true,
+            tree_hover: None,
             tree_list,
             tree_bar,
             console: CodeEdit::viewer("", Syntax::Plain, cx.focus_handle()),

@@ -547,6 +547,9 @@ impl Workspace {
     fn tree_rows(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.theme;
         let shown = self.tab().map(|tab| tab.target);
+        // A row is as wide as the sidebar and no wider: a long name ends in an ellipsis, and the
+        // row's buttons stay in sight.
+        let width = self.settings.sidebar_width;
         let mut out = Vec::new();
         for index in range {
             let Some(row) = self.tree.get(index).cloned() else { break };
@@ -555,7 +558,6 @@ impl Workspace {
                 Some(Target::Collection { coll }) => coll == row.coll && row.uid == 0,
                 _ => false,
             };
-            let group = SharedString::from(format!("tree-row-{index}"));
             let lead: AnyElement = match row.kind {
                 Kind::Request => div()
                     .flex()
@@ -585,17 +587,46 @@ impl Workspace {
                     ))
                     .into_any_element(),
             };
-            let (menu_row, click_row, press_row) = (row.clone(), row.clone(), row.clone());
+            let (menu_row, click_row, press_row, add_row) = (row.clone(), row.clone(), row.clone(), row.clone());
+            let small = |name: &'static str, icon: &'static str| {
+                div()
+                    .id(gpui::ElementId::NamedInteger(name.into(), index as u64))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(18.))
+                    .rounded(px(theme::RADIUS))
+                    .hover(move |s| s.bg(t.element_selected))
+                    .child(ui::icon(icon, 13., t.muted))
+            };
+            // Only the row under the pointer has them: elsewhere the name has the room.
+            let buttons = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .when(row.kind != Kind::Request, |d| {
+                    d.child(small("tree-add", "plus").on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.add_request(add_row.coll, add_row.uid, window, cx);
+                    })))
+                })
+                .child(small("tree-more", "more").on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.tree_menu(&menu_row, event.position(), window, cx);
+                })));
             out.push(
                 div()
                     .id(gpui::ElementId::NamedInteger("tree".into(), index as u64))
-                    .group(group.clone())
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .w(px(width))
+                    .overflow_hidden()
                     .h(px(24.))
                     .pl(px(8. + 14. * row.depth as f32))
-                    .pr(px(10.))
+                    .pr(px(14.))
                     .cursor_pointer()
                     .text_size(px(theme::TEXT))
                     .text_color(if row.kind == Kind::Request && !on { t.muted } else { t.text })
@@ -604,24 +635,15 @@ impl Workspace {
                     .hover(move |s| s.bg(t.element_hover))
                     .child(lead)
                     .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
-                    .child(
-                        div()
-                            .id(gpui::ElementId::NamedInteger("tree-more".into(), index as u64))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded(px(theme::RADIUS))
-                            .invisible()
-                            .group_hover(group, |s| s.visible())
-                            .hover(move |s| s.bg(t.element_selected))
-                            .child(ui::icon("more", 13., t.muted))
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.tree_menu(&menu_row, event.position(), window, cx);
-                            })),
-                    )
+                    .when(self.tree_hover == Some(index), |d| d.child(buttons))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.tree_hover = Some(index);
+                        } else if this.tree_hover == Some(index) {
+                            this.tree_hover = None;
+                        }
+                        cx.notify();
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| this.tree_menu(&press_row, event.position, window, cx)),
