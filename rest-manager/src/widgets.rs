@@ -1,11 +1,12 @@
 //! The parts that hold state in the window: text fields and selects.
 
 use crate::app::{Field, Run, Workspace, run};
-use crate::line_edit::{self, Key, LineEdit};
+use crate::line_edit::{self, Key, LineEdit, Open};
 use crate::theme;
 use crate::ui;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, KeyDownEvent, Pixels, Point, SharedString, Stateful, Window, anchored, deferred, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, KeyDownEvent, Pixels, Point, ScrollEvent, SharedString, Stateful, Window, anchored, deferred, div,
+    prelude::*, px,
 };
 use std::rc::Rc;
 
@@ -33,6 +34,19 @@ pub struct Input {
     pub on_edit: Option<Run>,
     /// Up (`false`) and Down (`true`), for a field that drives a list.
     pub on_arrow: Option<Rc<dyn Fn(&mut Workspace, bool, &mut Window, &mut Context<Workspace>)>>,
+    /// A cell of a table (a `bare` field in a row, 8 px from the cell's sides). Without the focus
+    /// it shows its text from the start, cut with … at the cell's end; with it, it opens over the
+    /// rows below and shows all of its text, wrapped.
+    pub opens: bool,
+    /// A field that `opens` draws what is not seen: a space as ·, a tab as →, a line end as ↵.
+    pub marks: bool,
+    /// A field that `opens` takes line ends: Shift-Enter makes one, a paste keeps its lines.
+    pub lines: bool,
+}
+
+/// Finds the text of a field that was drawn, for what the mouse does in it.
+fn edit_of(key: SharedString) -> impl Fn(&mut Workspace) -> &mut LineEdit + Clone + 'static {
+    move |this| &mut this.fields.get_mut(&key).expect("a drawn field exists").edit
 }
 
 impl Workspace {
@@ -102,7 +116,20 @@ impl Workspace {
         // How many characters fit: the box's inner width over the average advance of the font.
         let inner = o.width.unwrap_or(260.) - if o.bare { 0. } else { 18. } - if o.icon.is_some() { 20. } else { 0. };
         field.edit.show((inner / if o.mono { 7.9 } else { 6.9 }).max(4.) as usize);
-        let content = line_edit::content(&field.edit, &t, focused, o.mask, placeholder.to_string().into());
+        let opens = o.opens && !o.readonly;
+        field.edit.lines(opens && o.lines);
+        let placeholder = SharedString::from(placeholder.to_string());
+        let mut open = None;
+        let content = if opens && focused {
+            let font = gpui::font(if o.mono { theme::MONO } else { theme::FONT });
+            let look = Open { font, size: px(if o.mono { theme::SMALL } else { theme::TEXT }), width: px(inner), marks: o.marks };
+            open = Some(line_edit::opened(&mut field.edit, &t, look, placeholder, window));
+            div()
+        } else if opens {
+            line_edit::closed(&mut field.edit, &t, o.marks, placeholder)
+        } else {
+            line_edit::content(&field.edit, &t, focused, o.mask, placeholder)
+        };
         let handle = field.focus.clone();
         let base = div()
             .id(gpui::ElementId::Name(format!("input-{key}").into()))
@@ -149,6 +176,15 @@ impl Workspace {
                         return;
                     }
                     let Some(field) = this.fields.get_mut(&key) else { return };
+                    // The lines of an open field are the window's to measure: the field's own keys know no window.
+                    let mods = event.keystroke.modifiers;
+                    if (name == "up" || name == "down") && !mods.platform && !mods.control && !mods.alt {
+                        if field.edit.line_move(name == "down", mods.shift, window) {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        return;
+                    }
                     match line_edit::handle(&mut field.edit, event, cx) {
                         // Tab, shortcuts: the window's.
                         Key::Pass => return,
@@ -169,9 +205,43 @@ impl Workspace {
                     cx.notify();
                 }
             }));
-        line_edit::mouse(base, cx, move |this: &mut Workspace| {
-            &mut this.fields.get_mut(&key).expect("a drawn field exists").edit
-        })
+        let edit = edit_of(key);
+        let base = line_edit::mouse(base, cx, edit.clone());
+        let Some(lines) = open else { return base };
+        // The open field: a box over the cell and the rows below it, its first line where the cell's one was.
+        let wheel = edit.clone();
+        let over = div()
+            .occlude()
+            .w(px(inner + 16.))
+            .px(px(7.))
+            .py(px((theme::ROW - line_edit::LINE) / 2. - 1.))
+            .rounded(px(theme::RADIUS))
+            .border_1()
+            .border_color(t.border_focused)
+            .bg(t.editor)
+            .shadow_lg()
+            .overflow_hidden()
+            .cursor_text()
+            .child(lines)
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                if wheel(this).wheel(event.delta.pixel_delta(px(line_edit::LINE)).y.into()) {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            // A press anywhere else closes it; a press on another field then gives that one the focus.
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }));
+        let over = line_edit::mouse(over, cx, edit);
+        base.child(
+            div()
+                .absolute()
+                .left(px(-8.))
+                .top(px((theme::CONTROL - theme::ROW) / 2.))
+                .child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(over)).with_priority(1)),
+        )
     }
 }
 

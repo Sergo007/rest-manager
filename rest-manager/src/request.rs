@@ -394,18 +394,29 @@ fn table(
         let key = this.input(
             &cell(row, 'k'),
             if ghost { key_hint } else { "" },
-            Input { width: Some(key_w - 16.), bare: true, readonly: fixed, on_edit: edited.clone(), ..Default::default() },
+            Input { width: Some(key_w - 16.), bare: true, readonly: fixed, opens: true, marks: true, on_edit: edited.clone(), ..Default::default() },
             window,
             cx,
         );
         let value = this.input(
             &cell(row, 'v'),
             if ghost { if file { "Path of the file" } else { value_hint } } else { "" },
-            Input { width: Some(value_w - 16. - if file { 26. } else { 0. }), bare: true, mono: true, on_edit: edited.clone(), ..Default::default() },
+            Input {
+                width: Some(value_w - 16. - if file { 26. } else { 0. }),
+                bare: true,
+                mono: true,
+                // A file's path is one line, and its cell has a button to choose it.
+                opens: !file,
+                marks: true,
+                lines: true,
+                on_edit: edited.clone(),
+                ..Default::default()
+            },
             window,
             cx,
         );
-        let note = this.input(&cell(row, 'd'), "", Input { width: Some(note_w - 16.), bare: true, on_edit: edited, ..Default::default() }, window, cx);
+        let note =
+            this.input(&cell(row, 'd'), "", Input { width: Some(note_w - 16.), bare: true, opens: true, on_edit: edited, ..Default::default() }, window, cx);
         let check = div()
             .id(gpui::ElementId::NamedInteger(format!("t{id}:on").into(), row))
             .flex()
@@ -455,7 +466,7 @@ fn table(
         out = out.child(
             div()
                 .flex()
-                .h(px(28.))
+                .h(px(theme::ROW))
                 .border_t_1()
                 .border_color(t.border_variant)
                 .when(!on, |d| d.opacity(0.5))
