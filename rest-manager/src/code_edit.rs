@@ -965,7 +965,14 @@ pub fn view(
                         )
                         .child(
                             canvas(
-                                move |bounds, _, _| area.set(Area { left: bounds.origin.x, width: bounds.size.width }),
+                                move |bounds, window, _| {
+                                    // The rows of this frame were cut to the width of the frame before:
+                                    // when that was another width (none yet, on the first one), draw again.
+                                    if area.get().width != bounds.size.width {
+                                        window.request_animation_frame();
+                                    }
+                                    area.set(Area { left: bounds.origin.x, width: bounds.size.width })
+                                },
                                 move |bounds, _, window, cx| paint_row(row, t, hint, bounds, window, cx),
                             )
                             .flex_1()
