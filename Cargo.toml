@@ -17,7 +17,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "UNLICENSED"
 publish = false
 
@@ -29,11 +29,11 @@ migrate = { path = "crates/migrate" }
 
 # GPUI Fast (longbridge/gpui-fast): Zed's GPUI with retained views and cached scroll layers, under
 # its own name; pinned to the build gcp-log-explorer and trnzt-admin are tested with.
-gpui = { package = "gpui-fast", version = "=0.1.13" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.13" }
+gpui = { package = "gpui-fast", version = "=0.1.22" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22" }
 
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync", "time", "fs"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "multipart", "cookies", "http2", "macos-system-configuration"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "multipart", "cookies", "http2", "system-proxy"] }
 # The scripts' JavaScript: an engine in Rust, no node and no web view.
 boa_engine = "0.22"
 serde = { version = "1", features = ["derive"] }

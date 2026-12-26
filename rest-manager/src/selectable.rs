@@ -84,7 +84,9 @@ pub fn selected() -> Option<String> {
             return None;
         }
         // The viewer draws a code line's indent as no-break spaces: they copy as spaces.
-        sel.text.get(sel.source(lo)..sel.source(hi)).map(|s| s.replace('\u{a0}', " "))
+        sel.text
+            .get(sel.source(lo)..sel.source(hi))
+            .map(|s| s.replace('\u{a0}', " "))
     })
 }
 
@@ -92,7 +94,13 @@ pub fn selected() -> Option<String> {
 /// (a table's id, row and column); `selection` is the highlight's colour.
 pub fn selectable(key: impl Into<SharedString>, text: impl Into<SharedString>, selection: Hsla) -> Selectable {
     let text = text.into();
-    Selectable { key: key.into(), styled: StyledText::new(text.clone()), text, color: selection, ibeam: true }
+    Selectable {
+        key: key.into(),
+        styled: StyledText::new(text.clone()),
+        text,
+        color: selection,
+        ibeam: true,
+    }
 }
 
 pub struct Selectable {
@@ -111,14 +119,6 @@ impl Selectable {
     }
 }
 
-impl IntoElement for Selectable {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 /// The byte offset in the drawn text closest to `pos`.
 fn index_at(layout: &TextLayout, pos: Point<Pixels>) -> usize {
     layout.index_for_position(pos).unwrap_or_else(|i| i).min(layout.len())
@@ -127,8 +127,15 @@ fn index_at(layout: &TextLayout, pos: Point<Pixels>) -> usize {
 /// The word around `at` in `text`, as byte offsets.
 fn word(text: &str, at: usize) -> (usize, usize) {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '@';
-    let start = text[..at].char_indices().rev().find(|&(_, c)| !is_word(c)).map_or(0, |(i, c)| i + c.len_utf8());
-    let end = text[at..].char_indices().find(|&(_, c)| !is_word(c)).map_or(text.len(), |(i, _)| at + i);
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_word(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let end = text[at..]
+        .char_indices()
+        .find(|&(_, c)| !is_word(c))
+        .map_or(text.len(), |(i, _)| at + i);
     (start, end.max(start))
 }
 
@@ -149,7 +156,9 @@ fn shown_prefix(text: &str, shown: &str) -> Option<usize> {
 
 /// Fills the rows the drawn range `lo..hi` covers.
 fn paint_range(layout: &TextLayout, lo: usize, hi: usize, color: Hsla, window: &mut Window) {
-    let (Some(a), Some(b)) = (layout.position_for_index(lo), layout.position_for_index(hi)) else { return };
+    let (Some(a), Some(b)) = (layout.position_for_index(lo), layout.position_for_index(hi)) else {
+        return;
+    };
     let bounds = layout.bounds();
     let height = layout.line_height();
     let mut rect = |from: Point<Pixels>, to: Point<Pixels>| {
@@ -219,12 +228,16 @@ impl Element for Selectable {
         let layout = self.styled.layout().clone();
         let (key, text) = (self.key.clone(), self.text.clone());
         let range = SELECTION.with(|s| {
-            s.borrow().as_ref().filter(|sel| sel.key == key && sel.text == text && sel.anchor != sel.head).map(Selection::range)
+            s.borrow()
+                .as_ref()
+                .filter(|sel| sel.key == key && sel.text == text && sel.anchor != sel.head)
+                .map(Selection::range)
         });
         if let Some((lo, hi)) = range {
             paint_range(&layout, lo, hi, self.color, window);
         }
-        self.styled.paint(None, inspector_id, bounds, state, &mut (), window, cx);
+        self.styled
+            .paint(None, inspector_id, bounds, state, &mut (), window, cx);
         if self.ibeam {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
         }
@@ -276,7 +289,9 @@ impl Element for Selectable {
                 }
                 let changed = SELECTION.with(|s| {
                     let mut s = s.borrow_mut();
-                    let Some(sel) = s.as_mut().filter(|sel| mine(sel) && sel.pressed) else { return false };
+                    let Some(sel) = s.as_mut().filter(|sel| mine(sel) && sel.pressed) else {
+                        return false;
+                    };
                     if event.pressed_button != Some(MouseButton::Left) {
                         sel.pressed = false;
                         return false;
@@ -302,7 +317,9 @@ impl Element for Selectable {
             }
             let selected = SELECTION.with(|s| {
                 let mut s = s.borrow_mut();
-                let Some(sel) = s.as_mut().filter(|sel| mine(sel) && sel.pressed) else { return false };
+                let Some(sel) = s.as_mut().filter(|sel| mine(sel) && sel.pressed) else {
+                    return false;
+                };
                 sel.pressed = false;
                 sel.moved && sel.anchor != sel.head
             });

@@ -70,7 +70,8 @@ fn main() {
         app::init(cx);
         cx.set_menus(menus());
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        cx.open_window(
+        // The window opens on the next turn of the loop: the task is the request.
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.), px(560.))),
@@ -86,8 +87,11 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
-        )
-        .expect("window");
+        );
+        cx.spawn(async move |_| {
+            window.await.expect("window");
+        })
+        .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
