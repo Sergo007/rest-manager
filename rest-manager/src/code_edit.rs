@@ -12,8 +12,8 @@ use crate::app::{Run, Workspace};
 use crate::scrollbar::Scrollbar;
 use crate::theme::{self, Theme};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, ScrollStrategy, SharedString, Stateful, TextAlign, TextRun,
+    App, Bounds, ClipboardItem, Context, DispatchPhase, Div, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, ScrollStrategy, SharedString, Stateful, TextAlign, TextRun,
     UniformListScrollHandle, Window, canvas, div, fill, point, prelude::*, px, size, uniform_list,
 };
 use std::cell::Cell;
@@ -84,6 +84,10 @@ pub struct CodeEdit {
     scroll: usize,
     area: Rc<Cell<Area>>,
     dragging: bool,
+    /// Where a drag holds the pointer, anywhere in the window: past the text's edge, the text scrolls.
+    pointer: Option<gpui::Point<Pixels>>,
+    /// When the text last scrolled under a held pointer: the speed is by time, not by frames.
+    drifted: Option<Instant>,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     typed_at: Option<Instant>,
@@ -119,6 +123,8 @@ impl CodeEdit {
             scroll: 0,
             area: Rc::default(),
             dragging: false,
+            pointer: None,
+            drifted: None,
             undo: Vec::new(),
             redo: Vec::new(),
             typed_at: None,
@@ -665,19 +671,66 @@ impl CodeEdit {
         self.wanted = None;
     }
 
-    /// The mouse moved; `true` when the selection changed.
+    /// The mouse moved, anywhere in the window; `true` when the selection changed.
     pub fn mouse_move(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
         if !event.dragging() {
-            self.dragging = false;
+            self.release();
             return false;
         }
         if !self.dragging {
             return false;
         }
-        let at = self.at(event.position, window);
+        self.pointer = Some(event.position);
+        let (position, _) = self.held(event.position);
+        let at = self.clamp(self.at(position, window));
         let changed = at != self.caret;
-        self.caret = self.clamp(at);
+        self.caret = at;
         changed
+    }
+
+    /// The button is up: the drag is over.
+    pub fn release(&mut self) {
+        self.dragging = false;
+        self.pointer = None;
+        self.drifted = None;
+    }
+
+    /// A pointer brought back onto the lines in view, and how far above (less than 0) or below them it was.
+    fn held(&self, position: gpui::Point<Pixels>) -> (gpui::Point<Pixels>, f32) {
+        let bounds = self.list.0.borrow().base_handle.bounds();
+        let (top, bottom) = (bounds.top(), bounds.bottom());
+        if position.y < top {
+            (point(position.x, top), f32::from(position.y - top))
+        } else if position.y >= bottom {
+            (point(position.x, bottom - px(1.)), f32::from(position.y - bottom) + 1.)
+        } else {
+            (position, 0.)
+        }
+    }
+
+    /// While a drag holds the pointer above or below the text, the text scrolls under it, the faster
+    /// the farther the pointer is, and the selection grows with it. `true` while it scrolls.
+    fn drift(&mut self, window: &Window) -> bool {
+        let Some(pointer) = self.pointer.filter(|_| self.dragging) else { return false };
+        let (edge, over) = self.held(pointer);
+        if over == 0. {
+            self.drifted = None;
+            return false;
+        }
+        let now = Instant::now();
+        let passed = self.drifted.replace(now).map_or(0.016, |then| now.duration_since(then).as_secs_f32().min(0.05));
+        let speed = (over.abs() * 15.).clamp(150., 3000.);
+        let handle = self.list.0.borrow().base_handle.clone();
+        let (offset, limit) = (handle.offset(), f32::from(handle.max_offset().y).max(0.));
+        let y = (f32::from(offset.y) - speed * passed * over.signum()).clamp(-limit, 0.);
+        let moved = y != f32::from(offset.y);
+        if moved {
+            handle.set_offset(point(offset.x, px(y)));
+        } else {
+            self.drifted = None;
+        }
+        self.caret = self.clamp(self.at(edge, window));
+        moved
     }
 
     /// A sideways turn of the wheel; `true` when the text moved.
@@ -924,6 +977,10 @@ pub fn view(
     let t = workspace.theme;
     let id: SharedString = id.into();
     let Some(edit) = get(workspace) else { return div().id("code-none") };
+    if edit.drift(window) {
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+    }
+    let dragging = edit.dragging;
     let focused = edit.focus.is_focused(window);
     let (handle, list, bar) = (edit.focus.clone(), edit.list.clone(), edit.bar.clone());
     let (count, read_only) = (edit.lines.len(), edit.read_only);
@@ -1009,14 +1066,42 @@ pub fn view(
                 }
             }),
         )
-        .on_mouse_move(cx.listener({
-            let get = get.clone();
-            move |this, event: &MouseMoveEvent, window, cx| {
-                if get(this).is_some_and(|edit| edit.mouse_move(event, window)) {
-                    cx.notify();
-                }
-            }
-        }))
+        // A drag is followed over the whole window: past the text's edge it scrolls the text.
+        .when(dragging, |d| {
+            let (workspace, get) = (cx.weak_entity(), get.clone());
+            d.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event({
+                            let (workspace, get) = (workspace.clone(), get.clone());
+                            move |event: &MouseMoveEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ = workspace.update(cx, |this, cx| {
+                                        if let Some(edit) = get(this) {
+                                            edit.mouse_move(event, window);
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = workspace.update(cx, |this, cx| {
+                                    if let Some(edit) = get(this) {
+                                        edit.release();
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+        })
         .on_scroll(cx.listener({
             let get = get.clone();
             move |this, event: &ScrollEvent, _, cx| {
