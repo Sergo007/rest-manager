@@ -13,6 +13,7 @@ fn quoted(text: &str) -> String {
 pub fn write(request: &Request, auth: Option<&Auth>, scopes: &Scopes) -> String {
     let fill = |text: &str| scopes.fill(text);
     let mut wire = Wire::of(request);
+    wire.uncomment();
     let variables: Vec<(String, String)> = wire.path_variables.iter().map(|field| (field.key.clone(), fill(&field.value))).collect();
     let address = postman_collection::url::with_path_variables(&wire.url, |name| {
         variables.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())

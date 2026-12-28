@@ -49,6 +49,49 @@ pub struct WireBody {
     pub fields: Vec<Field>,
 }
 
+/// JSON without its `//` and `/* */` comments. What is inside a string is kept, and a line
+/// that held only a comment goes with it.
+pub fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['"', '/']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with('"') {
+            // To the closing quote, past the escaped ones.
+            let mut end = rest.len();
+            let mut escaped = false;
+            for (index, c) in rest.char_indices().skip(1) {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' | '\n' => {
+                        end = index + 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if rest.starts_with("//") {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            rest = &rest[end..];
+            out.truncate(out.trim_end_matches([' ', '\t']).len());
+            if out.is_empty() || out.ends_with('\n') {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+            }
+        } else if rest.starts_with("/*") {
+            rest = rest[2..].find("*/").map_or("", |end| &rest[end + 4..]);
+        } else {
+            out.push('/');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The request between its steps: what the scripts see as `pm.request` and may change, and
 /// what is then sent. Variables are filled in after the pre-request scripts.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -104,6 +147,16 @@ impl Wire {
             headers,
             body,
             path_variables: enabled(request.url.variable.as_ref()),
+        }
+    }
+
+    /// Takes the comments out of a JSON body, as Postman does before it sends one: a line that
+    /// is commented out in the editor is not sent.
+    pub fn uncomment(&mut self) {
+        match self.body.mode.as_str() {
+            "raw" if self.body.language == "json" => self.body.raw = without_comments(&self.body.raw),
+            "graphql" => self.body.variables = without_comments(&self.body.variables),
+            _ => {}
         }
     }
 
@@ -276,6 +329,7 @@ pub async fn run(job: Job, clients: Arc<Clients>, sink: Sink) -> Outcome {
     let fill = |text: &str| postman_collection::vars::fill(text, &|name| {
         outcome.scopes.get(name).map(str::to_string).or_else(|| dynamic::value(name))
     });
+    wire.uncomment();
     wire.resolve(&fill);
     if let Some(note) = auth.as_ref().and_then(|auth| wire.authorize(auth, &fill)) {
         sink(Log::Line { level: Level::Warn, text: note });
@@ -333,6 +387,27 @@ mod tests {
         assert_eq!(wire.url, "http://h/v1/42/x?a=1");
         assert_eq!(wire.headers[0].value, "1");
         assert_eq!(wire.body.fields[0].value, "1 b");
+    }
+
+    #[test]
+    fn the_comments_of_a_json_body_are_not_sent() {
+        let text = "{\n  \"a\": [\n    \"x\",\n    // \"y\",\n    \"z\" // last\n  ],\n  /* off */ \"u\": \"http://h/*x*/\\\"//\"\n}";
+        let clean = "{\n  \"a\": [\n    \"x\",\n    \"z\"\n  ],\n   \"u\": \"http://h/*x*/\\\"//\"\n}";
+        assert_eq!(without_comments(text), clean);
+        assert!(serde_json::from_str::<serde_json::Value>(clean).is_ok());
+        assert_eq!(without_comments("// only\n{}"), "{}");
+
+        let mut request = Request::new("post", "http://h");
+        let mut body = Body { mode: Some("raw".into()), raw: Some("a // b".into()), ..Default::default() };
+        request.body = Some(body.clone());
+        let mut wire = Wire::of(&request);
+        wire.uncomment();
+        assert_eq!(wire.body.raw, "a // b", "only JSON has comments");
+        body.set_language("json");
+        request.body = Some(body);
+        let mut wire = Wire::of(&request);
+        wire.uncomment();
+        assert_eq!(wire.body.raw, "a");
     }
 
     #[test]
