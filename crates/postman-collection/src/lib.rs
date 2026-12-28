@@ -200,6 +200,74 @@ impl Auth {
     }
 }
 
+// Client certificates
+
+/// The client certificate a request, a folder or a collection is sent with, under `certificate`
+/// as Postman's schema writes one: `{ "cert": { "src": "…" }, "key": { "src": "…" },
+/// "pfx": { "src": "…" }, "passphrase": "…" }`. Postman's own app keeps its certificates by
+/// host in its settings and takes no notice of this one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Certificate {
+    /// None is used, whatever the parent has: `{ "disabled": true }`.
+    pub none: bool,
+    pub crt: String,
+    pub key: String,
+    pub pfx: String,
+    pub passphrase: String,
+}
+
+impl Certificate {
+    /// The certificate among what a request, a folder or a collection holds besides what is
+    /// named; `None` when it has none of its own and its parent's is used.
+    pub fn of(extra: &Map<String, Value>) -> Option<Self> {
+        let held = extra.get("certificate")?.as_object()?;
+        let src = |name: &str| match held.get(name) {
+            Some(Value::Object(file)) => file.get("src").map(text_of).unwrap_or_default(),
+            Some(other) => text_of(other),
+            None => String::new(),
+        };
+        let found = Certificate {
+            none: held.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+            crt: src("cert"),
+            key: src("key"),
+            pfx: src("pfx"),
+            passphrase: held.get("passphrase").map(text_of).unwrap_or_default(),
+        };
+        (found.none || !found.crt.is_empty() || !found.key.is_empty() || !found.pfx.is_empty()).then_some(found)
+    }
+
+    /// Writes the certificate there, or takes it out. What else the file had with it (`name`,
+    /// `matches`) is kept.
+    pub fn put(certificate: Option<&Self>, extra: &mut Map<String, Value>) {
+        let Some(certificate) = certificate else {
+            extra.remove("certificate");
+            return;
+        };
+        let mut held = match extra.remove("certificate") {
+            Some(Value::Object(held)) => held,
+            _ => Map::new(),
+        };
+        if certificate.none {
+            held.insert("disabled".into(), Value::Bool(true));
+        } else {
+            held.remove("disabled");
+        }
+        for (name, path) in [("cert", &certificate.crt), ("key", &certificate.key), ("pfx", &certificate.pfx)] {
+            if path.is_empty() {
+                held.remove(name);
+            } else {
+                held.insert(name.into(), serde_json::json!({ "src": path }));
+            }
+        }
+        if certificate.passphrase.is_empty() {
+            held.remove("passphrase");
+        } else {
+            held.insert("passphrase".into(), Value::String(certificate.passphrase.clone()));
+        }
+        extra.insert("certificate".into(), Value::Object(held));
+    }
+}
+
 // Scripts
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -837,5 +905,28 @@ mod tests {
         assert!(matches!(read(SMALL).unwrap(), File::Collection(_)));
         assert!(read("{}").is_err());
         assert!(read(r#"{ "requests": [] }"#).is_err());
+    }
+
+    #[test]
+    fn a_certificate_is_kept_with_what_it_is_for() {
+        let mut extra = Map::new();
+        assert_eq!(Certificate::of(&extra), None);
+        extra.insert("certificate".into(), serde_json::json!({ "name": "pcc", "cert": { "src": "/a.crt" }, "key": "/a.key" }));
+        let mut found = Certificate::of(&extra).unwrap();
+        assert_eq!((found.crt.as_str(), found.key.as_str(), found.none), ("/a.crt", "/a.key", false));
+        found.key.clear();
+        found.pfx = "{{certs}}/a.pfx".into();
+        found.passphrase = "p".into();
+        Certificate::put(Some(&found), &mut extra);
+        assert_eq!(
+            extra["certificate"],
+            serde_json::json!({ "name": "pcc", "cert": { "src": "/a.crt" }, "pfx": { "src": "{{certs}}/a.pfx" }, "passphrase": "p" })
+        );
+        assert_eq!(Certificate::of(&extra), Some(found));
+        Certificate::put(Some(&Certificate { none: true, ..Default::default() }), &mut extra);
+        assert_eq!(extra["certificate"], serde_json::json!({ "name": "pcc", "disabled": true }));
+        assert!(Certificate::of(&extra).unwrap().none);
+        Certificate::put(None, &mut extra);
+        assert!(extra.is_empty());
     }
 }

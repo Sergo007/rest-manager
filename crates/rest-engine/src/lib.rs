@@ -9,7 +9,7 @@ mod dynamic;
 pub mod http;
 mod script;
 
-pub use http::{Clients, Options, Response, Sent};
+pub use http::{Certificate, Clients, HostCertificate, Options, Response, Sent, host_certificate};
 pub use postman_collection::vars::{Scopes, Vars};
 
 use postman_collection::{Auth, Request, url};

@@ -724,6 +724,9 @@ impl Workspace {
             Log::Line { level, text } => self.console_line(level, &text),
             Log::Exchange { sent, result, from_script } => {
                 let mut text = format!("{}{} {}", if from_script { "(script) " } else { "" }, sent.method, sent.url);
+                if !sent.certificate.is_empty() {
+                    text.push_str(&format!("  ·  client certificate {}", file_name(Path::new(&sent.certificate))));
+                }
                 let level = match &result {
                     Ok(response) => {
                         text.push_str(&format!(
@@ -876,6 +879,7 @@ impl Workspace {
                         Target::Collection { .. } => ("Collection".to_string(), "box"),
                         Target::Environment { .. } => ("Environment".to_string(), "globe"),
                         Target::Globals => (String::new(), "globe"),
+                        Target::Certificates => ("Settings".to_string(), "lock"),
                         Target::Scratch => ("Not saved".to_string(), "route"),
                     };
                     let id = tab.id;
@@ -923,6 +927,7 @@ impl Workspace {
         add("New collection", "Files", "box", run(|this, window, cx| this.ask_new_collection(window, cx)));
         add("New environment", "Files", "globe", run(|this, window, cx| this.ask_new_environment(window, cx)));
         add("Edit the global variables", "Files", "globe", run(|this, window, cx| this.open_environment(None, window, cx)));
+        add("Client certificates by host…", "Sending", "lock", run(|this, window, cx| this.open_certificates(window, cx)));
         add("Open the folder the collections are kept in", "Files", "folder-open", run(|_, _, cx| cx.open_with_system(&store::home())));
         add("Console: show or hide", "View", "terminal", run(|this, _, cx| this.toggle_console(cx)));
         add("Console: clear", "View", "trash", run(|this, _, cx| {
@@ -1096,6 +1101,7 @@ impl Workspace {
                 let name = match target {
                     Target::Collection { .. } => "box",
                     Target::Folder { .. } => "folder",
+                    Target::Certificates => "lock",
                     _ => "globe",
                 };
                 ui::icon(name, 13., if on { t.accent } else { t.muted }).into_any_element()
@@ -1262,6 +1268,17 @@ impl Workspace {
                         this.settings.save();
                         cx.notify();
                     })),
+            )
+            .child(
+                small("certificates")
+                    .child(ui::icon("file-text", 12., t.muted))
+                    .child(match self.settings.certificates.len() {
+                        0 => "No client certificates".to_string(),
+                        1 => "1 client certificate".to_string(),
+                        n => format!("{n} client certificates"),
+                    })
+                    .tooltip(ui::tip("Client certificates by host. A collection, a folder or a request can name its own in its Certificate section"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_certificates(window, cx))),
             )
             .child(
                 small("redirects")

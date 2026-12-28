@@ -13,18 +13,171 @@ pub struct Options {
     pub follow_redirects: bool,
     /// How long the whole exchange may take; zero for as long as it takes.
     pub timeout: Duration,
+    /// The client certificate of the request, its folder or its collection: every request of
+    /// the job is sent with it, those of its scripts too, whatever the host.
+    pub certificate: Option<Certificate>,
+    /// The client certificates by host, for a job that has none of its own.
+    pub host_certificates: Vec<HostCertificate>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { verify_tls: true, follow_redirects: true, timeout: Duration::ZERO }
+        Options { verify_tls: true, follow_redirects: true, timeout: Duration::ZERO, certificate: None, host_certificates: Vec::new() }
     }
+}
+
+/// A client certificate, for a server that asks who is calling (mutual TLS). The files are
+/// named by their paths: a certificate and its key as PEM, or both in one PKCS#12 file.
+#[derive(Clone, Default, PartialEq)]
+pub struct Certificate {
+    pub crt: String,
+    /// Empty when the certificate's file holds the key too.
+    pub key: String,
+    /// A `.pfx` or `.p12` file, in place of the two above.
+    pub pfx: String,
+    /// What the key or the PKCS#12 file is encrypted with.
+    pub passphrase: String,
+}
+
+impl std::fmt::Debug for Certificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The passphrase is not for a log.
+        f.debug_struct("Certificate").field("crt", &self.crt).field("key", &self.key).field("pfx", &self.pfx).finish_non_exhaustive()
+    }
+}
+
+impl Certificate {
+    /// The file that says which certificate it is: the PKCS#12 file, or the certificate's.
+    pub fn file(&self) -> &str {
+        if self.pfx.trim().is_empty() { self.crt.trim() } else { self.pfx.trim() }
+    }
+}
+
+/// A client certificate for the hosts that match: `api.example.com`, `*.example.com`,
+/// `localhost:8443`. Without a port it is 443; only `https` addresses match.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostCertificate {
+    pub host: String,
+    pub certificate: Certificate,
+}
+
+/// `*` in the pattern stands for any run of characters.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|skip| glob(rest, &text[skip..])),
+        Some((first, rest)) => text.first().is_some_and(|c| c.eq_ignore_ascii_case(first)) && glob(rest, &text[1..]),
+    }
+}
+
+fn host_matches(pattern: &str, url: &reqwest::Url) -> bool {
+    let pattern = pattern.trim();
+    let pattern = pattern.split_once("://").map_or(pattern, |(_, rest)| rest);
+    let pattern = pattern.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = match pattern.rsplit_once(':') {
+        Some((host, port)) if port == "*" || port.parse::<u16>().is_ok() => (host, port),
+        _ => (pattern, "443"),
+    };
+    let port_fits = port == "*" || url.port_or_known_default().is_some_and(|known| port.parse() == Ok(known));
+    url.scheme() == "https" && !host.is_empty() && port_fits && glob(host.as_bytes(), url.host_str().unwrap_or("").as_bytes())
+}
+
+/// The first certificate of the list whose host is the address's.
+pub fn host_certificate<'a>(list: &'a [HostCertificate], address: &str) -> Option<&'a HostCertificate> {
+    let address = address.trim();
+    let url = reqwest::Url::parse(address).ok().filter(|_| address.contains("://"))?;
+    list.iter().find(|entry| host_matches(&entry.host, &url))
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = encoded.as_bytes().chunks(64).map(|line| std::str::from_utf8(line).unwrap_or("")).collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+}
+
+async fn read_named(path: &str, what: &str) -> Result<Vec<u8>, String> {
+    tokio::fs::read(path.trim()).await.map_err(|e| format!("The client certificate's {what} {} could not be read: {e}", path.trim()))
+}
+
+/// A file that is PEM as it is; one that is DER wrapped as PEM under `label`.
+fn as_pem(bytes: Vec<u8>, label: &str) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) if text.contains("-----BEGIN ") => text,
+        Ok(text) => pem(label, text.as_bytes()),
+        Err(not_text) => pem(label, not_text.as_bytes()),
+    }
+}
+
+/// A key that is encrypted (PKCS#8, `BEGIN ENCRYPTED PRIVATE KEY`), opened with the passphrase.
+fn decrypted(key: String, passphrase: &str, path: &str) -> Result<String, String> {
+    const BEGIN: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+    const END: &str = "-----END ENCRYPTED PRIVATE KEY-----";
+    if key.contains("Proc-Type: 4,ENCRYPTED") {
+        return Err(format!(
+            "The key {path} is encrypted the old way (\"Proc-Type: 4,ENCRYPTED\"), which is not read here. Rewrite it once with: openssl pkcs8 -topk8 -in old.key -out new.key"
+        ));
+    }
+    let Some((before, rest)) = key.split_once(BEGIN) else { return Ok(key) };
+    let (inside, after) = rest.split_once(END).ok_or_else(|| format!("The key {path} is cut short."))?;
+    use base64::Engine;
+    let packed: String = inside.chars().filter(|c| !c.is_whitespace()).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(packed).map_err(|_| format!("The key {path} is not PEM."))?;
+    let opened = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice())
+        .map_err(|e| e.to_string())
+        .and_then(|info| info.decrypt(passphrase).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            if passphrase.is_empty() {
+                format!("The key {path} is encrypted: give its passphrase.")
+            } else {
+                format!("The key {path} did not open with the passphrase: {e}")
+            }
+        })?;
+    Ok(format!("{before}{}{after}", pem("PRIVATE KEY", opened.as_bytes())))
+}
+
+/// The certificate and its key as one PEM text, which is what the TLS library takes.
+async fn identity(certificate: &Certificate) -> Result<Vec<u8>, String> {
+    let (crt, key, pfx) = (certificate.crt.trim(), certificate.key.trim(), certificate.pfx.trim());
+    for path in [crt, key, pfx] {
+        if let Some((_, name)) = postman_collection::vars::find(path).into_iter().next() {
+            return Err(format!("The client certificate's file {path} has a variable with no value: {{{{{name}}}}}."));
+        }
+    }
+    if !pfx.is_empty() {
+        let bytes = read_named(pfx, "file").await?;
+        let store = p12_keystore::KeyStore::from_pkcs12(&bytes, &certificate.passphrase, p12_keystore::Pkcs12ImportPolicy::Relaxed).map_err(|e| {
+            format!("The PKCS#12 file {pfx} did not open{}: {e}", if certificate.passphrase.is_empty() { " (it may need its passphrase)" } else { " with the passphrase" })
+        })?;
+        let (_, chain) = store.private_key_chain().ok_or_else(|| format!("The PKCS#12 file {pfx} holds no private key."))?;
+        if chain.certs().is_empty() {
+            return Err(format!("The PKCS#12 file {pfx} holds no certificate for its key."));
+        }
+        let mut text = pem("PRIVATE KEY", chain.key().as_der());
+        chain.certs().iter().for_each(|cert| text.push_str(&pem("CERTIFICATE", cert.as_der())));
+        return Ok(text.into_bytes());
+    }
+    if crt.is_empty() {
+        return Err("The client certificate names no file: choose a CRT file and its KEY file, or a PFX file.".into());
+    }
+    let mut text = as_pem(read_named(crt, "file").await?, "CERTIFICATE");
+    if !key.is_empty() {
+        let key_text = as_pem(read_named(key, "key").await?, "PRIVATE KEY");
+        text = format!("{}\n{text}", decrypted(key_text, &certificate.passphrase, key)?);
+    } else {
+        text = decrypted(text, &certificate.passphrase, crt)?;
+        if !text.contains("PRIVATE KEY-----") {
+            return Err(format!("The client certificate {crt} has no key: choose its KEY file too."));
+        }
+    }
+    Ok(text.into_bytes())
 }
 
 /// The HTTP clients, one for each way of connecting, with the cookies they share.
 pub struct Clients {
     jar: Mutex<Arc<reqwest::cookie::Jar>>,
-    built: Mutex<HashMap<(bool, bool), reqwest::Client>>,
+    /// By whether TLS is verified, whether redirects are followed, and the client certificate.
+    built: Mutex<HashMap<(bool, bool, Option<Vec<u8>>), reqwest::Client>>,
 }
 
 impl Default for Clients {
@@ -34,17 +187,23 @@ impl Default for Clients {
 }
 
 impl Clients {
-    fn client(&self, options: &Options) -> Result<reqwest::Client, String> {
-        let key = (options.verify_tls, options.follow_redirects);
+    fn client(&self, options: &Options, identity: Option<Vec<u8>>) -> Result<reqwest::Client, String> {
+        let key = (options.verify_tls, options.follow_redirects, identity);
         let mut built = self.built.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(client) = built.get(&key) {
             return Ok(client.clone());
         }
         let jar = self.jar.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .cookie_provider(jar)
             .danger_accept_invalid_certs(!options.verify_tls)
-            .redirect(if options.follow_redirects { reqwest::redirect::Policy::limited(10) } else { reqwest::redirect::Policy::none() })
+            .redirect(if options.follow_redirects { reqwest::redirect::Policy::limited(10) } else { reqwest::redirect::Policy::none() });
+        if let Some(pem) = &key.2 {
+            let identity = reqwest::Identity::from_pem(pem)
+                .map_err(|e| format!("The client certificate could not be used (a certificate and its key, as PEM, are expected): {}", chain(&e)))?;
+            builder = builder.identity(identity);
+        }
+        let client = builder
             .build()
             .map_err(|e| format!("The HTTP client could not start: {}", chain(&e)))?;
         built.insert(key, client.clone());
@@ -68,6 +227,8 @@ pub struct Sent {
     pub headers: Vec<(String, String)>,
     /// The body as text, or what it is (`a file of 3 MB`).
     pub body: String,
+    /// The file of the client certificate the request went with; empty for none.
+    pub certificate: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -184,7 +345,18 @@ async fn exchange(wire: &Wire, options: &Options, clients: &Clients, sent: &mut 
     default(&mut headers, sent, "user-agent", concat!("rest-manager/", env!("CARGO_PKG_VERSION")));
     default(&mut headers, sent, "accept", "*/*");
 
-    let client = clients.client(options)?;
+    // The job's own certificate, or the one its host has; a server reached without TLS asks for none.
+    let certificate = (url.scheme() == "https")
+        .then(|| options.certificate.as_ref().or_else(|| options.host_certificates.iter().find(|entry| host_matches(&entry.host, &url)).map(|entry| &entry.certificate)))
+        .flatten();
+    let identity = match certificate {
+        Some(certificate) => {
+            sent.certificate = certificate.file().to_string();
+            Some(identity(certificate).await?)
+        }
+        None => None,
+    };
+    let client = clients.client(options, identity)?;
     let mut builder = client.request(method, url);
     let body = &wire.body;
     match body.mode.as_str() {
@@ -307,5 +479,30 @@ fn explain(error: &reqwest::Error, options: &Options) -> String {
         format!("{detail}. If the server's certificate is self-signed, turn off \"Verify TLS certificates\" in the status bar.")
     } else {
         detail
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_certificate_is_for_the_hosts_it_names() {
+        let entry = |host: &str| HostCertificate { host: host.into(), certificate: Certificate { crt: host.into(), ..Default::default() } };
+        let list = [entry("api.example.com"), entry("*.example.com:8443"), entry("https://Local.test:*/x")];
+        let found = |address: &str| host_certificate(&list, address).map(|entry| entry.host.as_str());
+        assert_eq!(found("https://API.example.com/v1?a=1"), Some("api.example.com"));
+        assert_eq!(found("https://api.example.com:444/"), None, "without a port it is 443");
+        assert_eq!(found("https://a.b.example.com:8443/"), Some("*.example.com:8443"));
+        assert_eq!(found("https://local.test:9000"), Some("https://Local.test:*/x"));
+        assert_eq!(found("http://api.example.com/"), None, "no certificate is shown without TLS");
+        assert_eq!(found("api.example.com"), None);
+    }
+
+    #[test]
+    fn der_is_wrapped_as_pem() {
+        assert_eq!(pem("X", &[0u8; 49]).lines().map(str::len).collect::<Vec<_>>(), [17, 64, 4, 15]);
+        assert_eq!(as_pem(b"-----BEGIN CERTIFICATE-----\n".to_vec(), "CERTIFICATE"), "-----BEGIN CERTIFICATE-----\n");
+        assert!(as_pem(vec![0x30, 0x82, 0xff], "CERTIFICATE").starts_with("-----BEGIN CERTIFICATE-----\nMIL/\n"));
     }
 }

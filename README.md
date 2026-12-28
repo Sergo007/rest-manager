@@ -45,6 +45,13 @@ roundtrip file.json` checks that for a file.
   query parameters kept in step with the address, headers, authorization (inherit, none, Bearer, Basic, API key),
   body (raw with a language, form-data with files, x-www-form-urlencoded, binary, GraphQL), description.
   A `curl …` command pasted into the address becomes the request; "Copy as curl" does the reverse.
+- **Client certificates** (mutual TLS): the Certificate section of a collection, a folder or a request names a CRT
+  file with its KEY file (PEM), or one PFX / PKCS#12 file, and a passphrase if the key is encrypted. The nearest one
+  wins: the request's, then its folders', then the collection's; "No client certificate" stops that. Where none is
+  named, the certificates by host apply (status bar, or ⌘K → "Client certificates by host…"), as in Postman:
+  `api.example.com`, `*.example.com`, `localhost:8443`. Paths may hold `{{variables}}`. A collection's certificate is
+  kept in its file under `certificate`, as Postman's schema writes one (Postman's app does not read it); those by
+  host are in `settings.json`. `--cert` and `--key` of a pasted curl command are read, and written by "Copy as curl".
 - **Scripts**: pre-request and post-response, of the collection, the folders and the request, in Postman's order.
   `pm.sendRequest` (callback or `await`), `pm.variables / environment / collectionVariables / globals`,
   `pm.request` (headers, url, body), `pm.response`, `pm.test`, `pm.expect` (chai's common assertions),
@@ -79,8 +86,8 @@ roundtrip file.json` checks that for a file.
   `pm.visualizer`; the collection runner and `setNextRequest`.
 - Authorization: OAuth 2.0 flows (a token the file holds is sent), Digest, AWS, Hawk, NTLM, OAuth 1 are kept in
   the file and not applied.
-- Dragging items in the tree; search inside a response; wrapping long lines (they scroll sideways); proxies and
-  client certificates beyond the system's settings; gRPC, WebSocket, mock servers, cloud sync.
+- Dragging items in the tree; search inside a response; wrapping long lines (they scroll sideways); proxies beyond
+  the system's settings; CA certificates of one's own; keys encrypted the old way (`Proc-Type: 4,ENCRYPTED`); gRPC, WebSocket, mock servers, cloud sync.
 
 ## Layout
 

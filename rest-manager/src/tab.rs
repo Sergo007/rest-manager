@@ -1,4 +1,4 @@
-//! A tab: a request, a folder, a collection or an environment as it is being edited, and for a
+//! A tab: a request, a folder, a collection, an environment or the client certificates as they are being edited, and for a
 //! request what came back when it was sent. Nothing touches the collection until the tab is
 //! saved; Send sends what the tab shows.
 //!
@@ -9,12 +9,12 @@
 use crate::app::{Coll, Workspace, run};
 use crate::code_edit::{CodeEdit, Syntax};
 use crate::json;
-use crate::store::Past;
+use crate::store::{HostCert, Past};
 use crate::ui::Tone;
 use gpui::{Context, Task, Window};
 use gpui_tokio::Tokio;
-use postman_collection::{Auth, Body, Environment, Event, Item, Pair, Request, set_description, set_script, url, vars::Scopes};
-use rest_engine::{Job, Level, Log, Options, Outcome, Script};
+use postman_collection::{Auth, Body, Certificate, Environment, Event, Item, Pair, Request, set_description, set_script, url, vars::Scopes};
+use rest_engine::{HostCertificate, Job, Level, Log, Options, Outcome, Script};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,8 @@ pub enum Target {
     Collection { coll: u64 },
     Environment { env: u64 },
     Globals,
+    /// The client certificates by host, of the settings.
+    Certificates,
 }
 
 impl Target {
@@ -51,6 +53,8 @@ pub enum Section {
     Scripts,
     Overview,
     Variables,
+    /// The client certificate: of a request, a folder, a collection; or the list of them by host.
+    Certificate,
 }
 
 impl Section {
@@ -60,6 +64,7 @@ impl Section {
             Target::Request { .. } | Target::Scratch => Section::Params,
             Target::Environment { .. } | Target::Globals => Section::Variables,
             Target::Folder { .. } | Target::Collection { .. } => Section::Overview,
+            Target::Certificates => Section::Certificate,
         }
     }
 
@@ -67,9 +72,12 @@ impl Section {
     pub fn fits(self, target: Target) -> bool {
         match target {
             Target::Request { .. } | Target::Scratch => self != Section::Variables,
-            Target::Collection { .. } => matches!(self, Section::Overview | Section::Variables | Section::Auth | Section::Scripts),
-            Target::Folder { .. } => matches!(self, Section::Overview | Section::Auth | Section::Scripts),
+            Target::Collection { .. } => {
+                matches!(self, Section::Overview | Section::Variables | Section::Auth | Section::Certificate | Section::Scripts)
+            }
+            Target::Folder { .. } => matches!(self, Section::Overview | Section::Auth | Section::Certificate | Section::Scripts),
             Target::Environment { .. } | Target::Globals => self == Section::Variables,
+            Target::Certificates => self == Section::Certificate,
         }
     }
 
@@ -83,11 +91,12 @@ impl Section {
             Section::Scripts => "scripts",
             Section::Overview => "overview",
             Section::Variables => "variables",
+            Section::Certificate => "certificate",
         }
     }
 
     pub fn named(name: &str) -> Option<Self> {
-        [Section::Params, Section::Auth, Section::Headers, Section::Body, Section::Scripts, Section::Overview, Section::Variables]
+        [Section::Params, Section::Auth, Section::Headers, Section::Body, Section::Scripts, Section::Overview, Section::Variables, Section::Certificate]
             .into_iter()
             .find(|section| section.name() == name)
     }
@@ -147,6 +156,11 @@ pub struct Tab {
     /// Where an API key goes: `header` or `query`.
     pub auth_in: String,
     auth_base: Option<Auth>,
+    /// The client certificate: `inherit` (the parent's, and after the collection the one of the
+    /// host), `none`, or `own`, whose files are the fields `cert:crt`, `cert:key`, `cert:pfx`.
+    pub cert: String,
+    /// The rows of the client certificates by host; their fields are `h<row>:host`, `h<row>:crt`…
+    pub hosts: Vec<u64>,
     /// `none`, `raw`, `urlencoded`, `formdata`, `file`, `graphql`.
     pub body_mode: String,
     /// What a raw body is: `json`, `text`, `xml`, `html`, `javascript`.
@@ -476,6 +490,8 @@ impl Workspace {
             auth: if matches!(target, Target::Collection { .. }) { "noauth".into() } else { "inherit".into() },
             auth_in: "header".into(),
             auth_base: None,
+            cert: "inherit".into(),
+            hosts: Vec::new(),
             body_mode: "none".into(),
             language: "json".into(),
             body: CodeEdit::new("", Syntax::Json, focus()),
@@ -544,6 +560,83 @@ impl Workspace {
         }
     }
 
+    fn fill_cert(&mut self, index: usize, certificate: Option<Certificate>, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[index];
+        tab.cert = match &certificate {
+            None => "inherit",
+            Some(certificate) if certificate.none => "none",
+            Some(_) => "own",
+        }
+        .to_string();
+        let prefix = tab.key("cert:");
+        let certificate = certificate.unwrap_or_default();
+        for (name, value) in [("crt", &certificate.crt), ("key", &certificate.key), ("pfx", &certificate.pfx), ("passphrase", &certificate.passphrase)] {
+            self.set_text(&format!("{prefix}{name}"), value, cx);
+        }
+    }
+
+    /// The client certificate the tab shows; `None` when it is the parent's.
+    fn cert_of(&self, tab: &Tab) -> Option<Certificate> {
+        let field = |name: &str| self.raw_text(&tab.key(&format!("cert:{name}"))).trim().to_string();
+        match tab.cert.as_str() {
+            "none" => Some(Certificate { none: true, ..Default::default() }),
+            "own" => {
+                let own = Certificate { none: false, crt: field("crt"), key: field("key"), pfx: field("pfx"), passphrase: self.raw_text(&tab.key("cert:passphrase")) };
+                // One that names no file is none of its own.
+                (!own.crt.is_empty() || !own.key.is_empty() || !own.pfx.is_empty()).then_some(own)
+            }
+            _ => None,
+        }
+    }
+
+    /// The client certificate a request of the tab goes with, when the tab names none itself:
+    /// the nearest folder's or the collection's, and where it is from.
+    pub fn cert_inherited(&self, target: Target) -> Option<(Certificate, String)> {
+        let (Target::Request { coll, item } | Target::Folder { coll, item }) = target else { return None };
+        let c = self.coll(coll)?;
+        let folders = c.data.ancestors(item).unwrap_or_default();
+        folders
+            .iter()
+            .rev()
+            .find_map(|folder| Certificate::of(&folder.extra).map(|found| (found, format!("the folder {}", folder.name))))
+            .or_else(|| Certificate::of(&c.data.extra).map(|found| (found, format!("the collection {}", c.data.info.name))))
+    }
+
+    /// The client certificates by host, their variables filled in.
+    pub fn host_certificates(&self, scopes: &Scopes) -> Vec<HostCertificate> {
+        self.settings
+            .certificates
+            .iter()
+            .map(|entry| HostCertificate {
+                host: scopes.fill(&entry.host),
+                certificate: rest_engine::Certificate {
+                    crt: scopes.fill(&entry.crt),
+                    key: scopes.fill(&entry.key),
+                    pfx: scopes.fill(&entry.pfx),
+                    passphrase: scopes.fill(&entry.passphrase),
+                },
+            })
+            .collect()
+    }
+
+    /// What a job is sent with: the certificate of the request, its folder or its collection,
+    /// its variables filled in; without one, those by host.
+    fn certificates_for(&self, own: Option<Certificate>, scopes: &Scopes) -> (Option<rest_engine::Certificate>, Vec<HostCertificate>) {
+        match own {
+            Some(own) if own.none => (None, Vec::new()),
+            Some(own) => (
+                Some(rest_engine::Certificate {
+                    crt: scopes.fill(&own.crt),
+                    key: scopes.fill(&own.key),
+                    pfx: scopes.fill(&own.pfx),
+                    passphrase: scopes.fill(&own.passphrase),
+                }),
+                Vec::new(),
+            ),
+            None => (None, self.host_certificates(scopes)),
+        }
+    }
+
     /// Puts a request into the tab's fields, tables and editors.
     fn fill_request(&mut self, index: usize, request: &Request, cx: &mut Context<Self>) {
         let id = self.tabs[index].id;
@@ -578,6 +671,7 @@ impl Workspace {
         }
         self.set_text(&format!("t{id}:file"), &body.file_src(), cx);
         self.fill_auth(index, request.auth.as_ref(), cx);
+        self.fill_cert(index, Certificate::of(&request.extra), cx);
         let tab = &mut self.tabs[index];
         tab.method = if request.method.trim().is_empty() { "GET".into() } else { request.method.trim().to_uppercase() };
         tab.body_mode = match body.mode.as_deref() {
@@ -610,6 +704,7 @@ impl Workspace {
         request.url.update(&self.raw_text(&tab.key("url")));
         request.header = Some(self.pairs_of(tab, Table::Headers));
         request.auth = self.auth_of(tab);
+        Certificate::put(self.cert_of(tab).as_ref(), &mut request.extra);
         request.body = match tab.body_mode.as_str() {
             "none" => None,
             mode => {
@@ -730,14 +825,17 @@ impl Workspace {
             return;
         }
         let Some(c) = self.coll(coll) else { return };
-        let (name, description, auth, events, variables) = match c.data.find(item) {
-            Some(folder) => (folder.name.clone(), folder.description.clone(), folder.auth.clone(), folder.event.clone(), Vec::new()),
+        let (name, description, auth, events, variables, certificate) = match c.data.find(item) {
+            Some(folder) => {
+                (folder.name.clone(), folder.description.clone(), folder.auth.clone(), folder.event.clone(), Vec::new(), Certificate::of(&folder.extra))
+            }
             None if item == 0 => (
                 c.data.info.name.clone(),
                 c.data.info.description.clone(),
                 c.data.auth.clone(),
                 c.data.event.clone(),
                 c.data.variable.clone().unwrap_or_default(),
+                Certificate::of(&c.data.extra),
             ),
             None => return,
         };
@@ -747,6 +845,7 @@ impl Workspace {
         self.set_text(&format!("t{id}:name"), &name, cx);
         self.tabs[index].description.set(&postman_collection::description_text(description.as_ref()));
         self.fill_auth(index, auth.as_ref(), cx);
+        self.fill_cert(index, certificate, cx);
         self.fill_scripts(index, events.as_ref());
         self.tabs[index].variables = self.rows_from(id, &variables, true, cx);
         self.recall_view(index);
@@ -773,6 +872,56 @@ impl Workspace {
         self.tabs[index].variables = self.rows_from(id, data.values.as_deref().unwrap_or_default(), true, cx);
     }
 
+    /// The client certificates by host: the app's own, in its settings.
+    pub fn open_certificates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_open(Target::Certificates, window, cx) {
+            return;
+        }
+        let tab = self.blank_tab(Target::Certificates, cx);
+        let id = tab.id;
+        let index = self.push_tab(tab, window, cx);
+        for entry in self.settings.certificates.clone() {
+            let row = self.id();
+            for (name, value) in [("host", &entry.host), ("crt", &entry.crt), ("key", &entry.key), ("pfx", &entry.pfx), ("passphrase", &entry.passphrase)] {
+                self.set_text(&format!("t{id}:h{row}:{name}"), value, cx);
+            }
+            self.tabs[index].hosts.push(row);
+        }
+        if self.tabs[index].hosts.is_empty() {
+            self.add_host_certificate(id, window, cx);
+            self.tabs[index].dirty = false;
+        }
+    }
+
+    pub fn add_host_certificate(&mut self, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.id();
+        self.edit_tab(tab, cx, |tab| tab.hosts.push(row));
+        self.focus_field(&format!("t{tab}:h{row}:host"), window, cx);
+    }
+
+    pub fn remove_host_certificate(&mut self, tab: u64, row: u64, cx: &mut Context<Self>) {
+        self.edit_tab(tab, cx, |tab| tab.hosts.retain(|known| *known != row));
+        self.drop_fields(&format!("t{tab}:h{row}:"));
+    }
+
+    /// The rows of the tab of client certificates by host; one that says nothing is left out.
+    fn host_certs_of(&self, tab: &Tab) -> Vec<HostCert> {
+        tab.hosts
+            .iter()
+            .map(|row| {
+                let field = |name: &str| self.raw_text(&tab.key(&format!("h{row}:{name}")));
+                HostCert {
+                    host: field("host").trim().to_string(),
+                    crt: field("crt").trim().to_string(),
+                    key: field("key").trim().to_string(),
+                    pfx: field("pfx").trim().to_string(),
+                    passphrase: field("passphrase"),
+                }
+            })
+            .filter(|entry| *entry != HostCert::default())
+            .collect()
+    }
+
     /// The variables of an open tab that nobody edits are read again: a script changed them.
     fn refresh_variables(&mut self, target: Target, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.target == target && !tab.dirty) else { return };
@@ -796,6 +945,7 @@ impl Workspace {
         match self.text(&tab.key("name")) {
             name if name.is_empty() => match tab.target {
                 Target::Globals => "Globals".into(),
+                Target::Certificates => "Client certificates".into(),
                 Target::Environment { .. } => "Untitled environment".into(),
                 Target::Collection { .. } => "Untitled collection".into(),
                 Target::Folder { .. } => "Untitled folder".into(),
@@ -833,21 +983,23 @@ impl Workspace {
                 done.ok_or("The request is no longer in its collection.").and_then(|()| self.write_collection(coll))
             }
             Target::Folder { coll, item } => {
-                let auth = self.auth_of(tab);
+                let (auth, certificate) = (self.auth_of(tab), self.cert_of(tab));
                 let done = self.coll_mut(coll).and_then(|c| c.data.find_mut(item)).map(|folder| {
                     folder.name = name.clone();
                     set_description(&mut folder.description, &description);
                     folder.auth = auth;
+                    Certificate::put(certificate.as_ref(), &mut folder.extra);
                     events(&mut folder.event);
                 });
                 done.ok_or("The folder is no longer in its collection.").and_then(|()| self.write_collection(coll))
             }
             Target::Collection { coll } => {
-                let (auth, variables) = (self.auth_of(tab), self.pairs_of(tab, Table::Variables));
+                let (auth, variables, certificate) = (self.auth_of(tab), self.pairs_of(tab, Table::Variables), self.cert_of(tab));
                 let done = self.coll_mut(coll).map(|c| {
                     c.data.info.name = name.clone();
                     set_description(&mut c.data.info.description, &description);
                     c.data.auth = auth;
+                    Certificate::put(certificate.as_ref(), &mut c.data.extra);
                     events(&mut c.data.event);
                     // A collection that never had variables gets no empty list of them.
                     c.data.variable = (!variables.is_empty() || c.data.variable.is_some()).then_some(variables);
@@ -869,6 +1021,16 @@ impl Workspace {
                 self.globals.values = Some(self.pairs_of(tab, Table::Variables));
                 crate::store::write(&crate::store::globals_path(), &self.globals.to_json())
                     .map_err(|_| "The globals' file could not be written.")
+            }
+            Target::Certificates => {
+                let entries = self.host_certs_of(tab);
+                if entries.iter().any(|entry| entry.host.is_empty()) {
+                    Err("A certificate has no host: say which host it is for, as api.example.com or *.example.com.")
+                } else {
+                    self.settings.certificates = entries;
+                    self.settings.save();
+                    Ok(())
+                }
             }
         };
         match saved {
@@ -930,7 +1092,7 @@ impl Workspace {
     }
 
     /// The authorization in effect for the tab's request, and the scripts around it.
-    fn around(&self, tab: &Tab, request: &Request) -> (Option<Auth>, Vec<Script>, Vec<Script>) {
+    fn around(&self, tab: &Tab, request: &Request) -> (Option<Auth>, Vec<Script>, Vec<Script>, Option<Certificate>) {
         let (mut pre, mut post) = (Vec::new(), Vec::new());
         let mut auth = None;
         if let Target::Request { coll, item } = tab.target {
@@ -950,7 +1112,8 @@ impl Workspace {
         }
         pre.push(Script { origin: "request".into(), source: tab.pre.text() });
         post.push(Script { origin: "request".into(), source: tab.post.text() });
-        (auth.filter(|auth| !matches!(auth.kind().as_str(), "" | "noauth")), pre, post)
+        let certificate = Certificate::of(&request.extra).or_else(|| self.cert_inherited(tab.target).map(|(found, _)| found));
+        (auth.filter(|auth| !matches!(auth.kind().as_str(), "" | "noauth")), pre, post, certificate)
     }
 
     pub fn send(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -971,10 +1134,11 @@ impl Workspace {
             self.toast(Tone::Warning, "Type an address to send the request to.", cx);
             return;
         }
-        let (auth, pre, post) = self.around(tab, &request);
+        let (auth, pre, post, certificate) = self.around(tab, &request);
         let coll = tab.target.coll();
         let before = self.scopes(coll);
         let name = self.tab_name(tab);
+        let (certificate, host_certificates) = self.certificates_for(certificate, &before);
         let job = Job {
             name: name.clone(),
             request: request.clone(),
@@ -986,6 +1150,8 @@ impl Workspace {
                 verify_tls: self.settings.verify_tls,
                 follow_redirects: self.settings.follow_redirects,
                 timeout: Duration::from_secs(self.settings.timeout),
+                certificate,
+                host_certificates,
             },
         };
         let logs: Arc<Mutex<Vec<Log>>> = Arc::default();
@@ -1080,6 +1246,9 @@ impl Workspace {
             (_, Some(outcome), _) => {
                 let sent = outcome.sent.as_ref().map(|sent| {
                     let mut lines = vec![format!("{} {}", sent.method, sent.url)];
+                    if !sent.certificate.is_empty() {
+                        lines.push(format!("(client certificate: {})", sent.certificate));
+                    }
                     lines.extend(sent.headers.iter().map(|(key, value)| format!("{key}: {value}")));
                     if !sent.body.is_empty() {
                         lines.push(String::new());
@@ -1169,8 +1338,11 @@ impl Workspace {
     pub fn curl_of(&self, id: u64) -> Option<String> {
         let tab = self.tabs.iter().find(|t| t.id == id)?;
         let request = self.request_of(tab);
-        let (auth, _, _) = self.around(tab, &request);
-        Some(crate::curl::write(&request, auth.as_ref(), &self.scopes(tab.target.coll())))
+        let (auth, _, _, certificate) = self.around(tab, &request);
+        let scopes = self.scopes(tab.target.coll());
+        let (own, by_host) = self.certificates_for(certificate, &scopes);
+        let certificate = own.or_else(|| rest_engine::host_certificate(&by_host, &scopes.fill(&request.url.raw)).map(|entry| entry.certificate.clone()));
+        Some(crate::curl::write(&request, auth.as_ref(), certificate.as_ref(), &scopes))
     }
 
     /// Makes the tab's body tidy JSON, if it is JSON.

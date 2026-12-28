@@ -19,6 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 base64.workspace = true
+p12-keystore = "0.4"
+pkcs8 = { version = "0.11", features = ["encryption", "std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "io-util"] }

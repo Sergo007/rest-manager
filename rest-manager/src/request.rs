@@ -105,6 +105,7 @@ fn head(this: &mut Workspace, id: u64, width: f32, window: &mut Window, cx: &mut
         Target::Collection { .. } => trail.push("Collection".into()),
         Target::Environment { .. } => trail.push("Environment".into()),
         Target::Globals => trail.push("Variables every request sees".into()),
+        Target::Certificates => trail.push("Settings".into()),
     }
     let trail_text: SharedString = trail.join("  /  ").into();
     let name_key = tab.key("name");
@@ -113,8 +114,8 @@ fn head(this: &mut Workspace, id: u64, width: f32, window: &mut Window, cx: &mut
         _ => None,
     };
     let name_width = (width - 420.).clamp(160., 420.);
-    let name: AnyElement = if target == Target::Globals {
-        div().font_weight(FontWeight::SEMIBOLD).child("Globals").into_any_element()
+    let name: AnyElement = if matches!(target, Target::Globals | Target::Certificates) {
+        div().font_weight(FontWeight::SEMIBOLD).child(this.tab_name(tab)).into_any_element()
     } else {
         this.input(&name_key, "Name", Input { width: Some(name_width), on_edit: Some(dirty(id)), on_enter: Some(run(move |this, window, cx| this.save_tab(id, window, cx))), ..Default::default() }, window, cx)
             .into_any_element()
@@ -261,12 +262,14 @@ fn sections(this: &mut Workspace, id: u64, cx: &mut Context<Workspace>) -> Div {
     let dot = |there: bool| there.then(|| SharedString::from(""));
     let scripts = dot(!tab.pre.is_blank() || !tab.post.is_blank());
     let auth = dot(!matches!(tab.auth.as_str(), "inherit" | "noauth"));
+    let certificate = dot(tab.cert != "inherit");
     let all: Vec<(Section, &'static str, Option<SharedString>)> = match tab.target {
         Target::Request { .. } | Target::Scratch => vec![
             (Section::Params, "Params", count(Table::Query).or(count(Table::Path).map(|_| "".into()))),
             (Section::Auth, "Authorization", auth),
             (Section::Headers, "Headers", count(Table::Headers)),
             (Section::Body, "Body", dot(tab.body_mode != "none")),
+            (Section::Certificate, "Certificate", certificate),
             (Section::Scripts, "Scripts", scripts),
             (Section::Overview, "Docs", dot(!tab.description.is_blank())),
         ],
@@ -274,10 +277,18 @@ fn sections(this: &mut Workspace, id: u64, cx: &mut Context<Workspace>) -> Div {
             (Section::Overview, "Overview", None),
             (Section::Variables, "Variables", count(Table::Variables)),
             (Section::Auth, "Authorization", auth),
+            (Section::Certificate, "Certificate", certificate),
             (Section::Scripts, "Scripts", scripts),
         ],
-        Target::Folder { .. } => {
-            vec![(Section::Overview, "Overview", None), (Section::Auth, "Authorization", auth), (Section::Scripts, "Scripts", scripts)]
+        Target::Folder { .. } => vec![
+            (Section::Overview, "Overview", None),
+            (Section::Auth, "Authorization", auth),
+            (Section::Certificate, "Certificate", certificate),
+            (Section::Scripts, "Scripts", scripts),
+        ],
+        Target::Certificates => {
+            let count = tab.hosts.len();
+            vec![(Section::Certificate, "By host", (count > 0).then(|| SharedString::from(count.to_string())))]
         }
         Target::Environment { .. } | Target::Globals => vec![(Section::Variables, "Variables", count(Table::Variables))],
     };
@@ -330,6 +341,11 @@ fn section_body(this: &mut Workspace, id: u64, section: Section, width: f32, win
                 .into_any_element()
         }
         Section::Auth => scroll("auth").child(auth(this, id, width, window, cx)).into_any_element(),
+        Section::Certificate => {
+            let hosts = this.tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| tab.target == Target::Certificates);
+            let content = if hosts { host_certificates(this, id, width, window, cx) } else { certificate(this, id, width, window, cx) };
+            scroll("certificate").child(content).into_any_element()
+        }
         Section::Body => body(this, id, width, window, cx).into_any_element(),
         Section::Scripts => scripts(this, id, window, cx).into_any_element(),
         Section::Overview => {
@@ -502,7 +518,10 @@ impl Workspace {
                     if let Some(path) = paths.first() {
                         this.set_text(&key, &path.to_string_lossy(), cx);
                         this.edit_tab(tab, cx, |_| {});
-                        this.row_edited(tab, Table::Form, cx);
+                        // A cell of the form's table; the other fields a file is chosen for are not rows.
+                        if key.ends_with(":v") {
+                            this.row_edited(tab, Table::Form, cx);
+                        }
                     }
                 });
             }
@@ -598,6 +617,154 @@ fn auth(this: &mut Workspace, id: u64, width: f32, window: &mut Window, cx: &mut
         )),
     };
     out.child(note("A request that sets the same header itself (a script's pm.request.headers.add too) keeps its own.", this))
+}
+
+const CERTIFICATE_FILES: &[(&str, &str, &str)] = &[
+    ("crt", "CRT file", "{{certs}}/client.crt  ·  the certificate, as PEM"),
+    ("key", "KEY file", "{{certs}}/client.key  ·  its private key"),
+    ("pfx", "PFX file", "or one .pfx / .p12 file in place of the two"),
+];
+
+/// The fields of a client certificate, whose keys start with `prefix`: the files, each with a
+/// button to choose it, and the passphrase.
+fn certificate_fields(this: &mut Workspace, id: u64, prefix: &str, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> Vec<Div> {
+    let t = this.theme;
+    let field_width = (width - 24. - 120. - 36.).clamp(200., 560.);
+    let mut out = Vec::new();
+    for (name, text, hint) in CERTIFICATE_FILES {
+        let key = format!("{prefix}{name}");
+        let input = this.input(&key, hint, Input { width: Some(field_width), mono: true, on_edit: Some(dirty(id)), ..Default::default() }, window, cx);
+        out.push(
+            div().flex().items_center().gap(px(10.)).child(label(text, this)).child(input).child(
+                ui::icon_button(SharedString::from(format!("{key}:pick")), "folder-open", "Choose a file", Tone::Neutral, &t)
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_file(id, key.clone(), cx))),
+            ),
+        );
+    }
+    let passphrase = this.input(
+        &format!("{prefix}passphrase"),
+        "If the key or the PFX file is encrypted",
+        Input { width: Some(field_width), mono: true, mask: true, on_edit: Some(dirty(id)), ..Default::default() },
+        window,
+        cx,
+    );
+    out.push(div().flex().items_center().gap(px(10.)).child(label("Passphrase", this)).child(passphrase));
+    out
+}
+
+/// The client certificate of a request, a folder or a collection.
+fn certificate(this: &mut Workspace, id: u64, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> Div {
+    let t = this.theme;
+    let Some(tab) = this.tabs.iter().find(|tab| tab.id == id) else { return div() };
+    let (kind, target) = (tab.cert.clone(), tab.target);
+    let has_parent = matches!(target, Target::Request { .. } | Target::Folder { .. });
+    let whose = match target {
+        Target::Collection { .. } => "Every request of the collection is sent with it, unless a folder or the request names another.",
+        Target::Folder { .. } => "Every request in the folder is sent with it, unless a folder inside or the request names another.",
+        _ => "The request is sent with it, and so is what its scripts send (pm.sendRequest).",
+    };
+    let inherit = if has_parent { "Inherit from the parent" } else { "By host, from the app's list" };
+    let options = vec![Opt::new("inherit", inherit), Opt::new("none", "No client certificate"), Opt::new("own", "Certificate files")];
+    let current: SharedString = options.iter().find(|option| option.value == kind).map(|option| option.label.clone()).unwrap_or_default();
+    let select = this.select(
+        &format!("t{id}:cert-kind"),
+        Some(current),
+        "",
+        Some(260.),
+        Rc::new(options),
+        false,
+        None,
+        Rc::new(move |this, option, _, cx| {
+            let value = option.value.to_string();
+            this.edit_tab(id, cx, |tab| tab.cert = value);
+        }),
+        window,
+        cx,
+    );
+    let mut out = div().flex().flex_col().gap(px(8.)).child(div().flex().items_center().gap(px(10.)).child(label("Certificate", this)).child(select));
+    out = match kind.as_str() {
+        "own" => out
+            .children(certificate_fields(this, id, &format!("t{id}:cert:"), width, window, cx))
+            .child(note(whose, this))
+            .child(note(
+                "A path may hold {{variables}}: a collection that is shared can name {{certs}}/client.crt, and each machine say where its folder is in an environment. The passphrase is kept in the collection's file as it is typed; {{a variable}} keeps it out of it.",
+                this,
+            )),
+        "none" => out.child(note("No client certificate is shown to the server, whatever the parent or the host's entry says.", this)),
+        _ => {
+            // What it comes to: the nearest folder's, the collection's, or the host's.
+            let effect = match this.cert_inherited(target) {
+                Some((found, from)) if found.none => format!("none: {from} says to send without one"),
+                Some((found, from)) => format!("{} of {from}", if found.pfx.is_empty() { found.crt } else { found.pfx }),
+                None if target.is_request() => {
+                    let scopes = this.scopes(target.coll());
+                    let address = scopes.fill(&this.raw_text(&format!("t{id}:url")));
+                    match rest_engine::host_certificate(&this.host_certificates(&scopes), &address) {
+                        Some(entry) => format!("{}, by the host {}", entry.certificate.file(), entry.host),
+                        None => "none: neither the collection nor a folder names one, and no certificate by host is for this address".to_string(),
+                    }
+                }
+                None => "the certificate by host of each request's address, if there is one".to_string(),
+            };
+            out.child(div().text_size(px(theme::SMALL)).text_color(t.muted).child(format!("In effect: {effect}.")))
+        }
+    };
+    out.child(
+        div().flex().pt(px(4.)).child(
+            ui::button("open-host-certificates", "Certificates by host…", Kind::Ghost, &t)
+                .on_click(cx.listener(|this, _, window, cx| this.open_certificates(window, cx))),
+        ),
+    )
+}
+
+/// The client certificates by host, of the settings.
+fn host_certificates(this: &mut Workspace, id: u64, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> Div {
+    let t = this.theme;
+    let Some(tab) = this.tabs.iter().find(|tab| tab.id == id) else { return div() };
+    let rows = tab.hosts.clone();
+    let field_width = (width - 24. - 120. - 36.).clamp(200., 560.);
+    let mut out = div().flex().flex_col().gap(px(10.)).child(note(
+        "A request to a host listed here is sent with the host's certificate, unless its collection, a folder or the request itself names one in its Certificate section. Only https addresses; api.example.com is port 443, localhost:8443 names another, *.example.com every host under one.",
+        this,
+    ));
+    if rows.is_empty() {
+        out = out.child(div().text_size(px(theme::SMALL)).text_color(t.muted).child("No client certificate by host yet."));
+    }
+    for row in rows {
+        let prefix = format!("t{id}:h{row}:");
+        let host = this.input(
+            &format!("{prefix}host"),
+            "api.example.com  ·  *.example.com  ·  localhost:8443",
+            Input { width: Some(field_width), mono: true, on_edit: Some(dirty(id)), ..Default::default() },
+            window,
+            cx,
+        );
+        out = out.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(theme::RADIUS))
+                .border_1()
+                .border_color(t.border_variant)
+                .child(
+                    div().flex().items_center().gap(px(10.)).child(label("Host", this)).child(host).child(
+                        ui::icon_button(SharedString::from(format!("{prefix}remove")), "trash", "Remove the certificate", Tone::Neutral, &t)
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_host_certificate(id, row, cx))),
+                    ),
+                )
+                .children(certificate_fields(this, id, &prefix, width, window, cx)),
+        );
+    }
+    out.child(
+        div().flex().child(
+            ui::button("add-host-certificate", "Add a certificate", Kind::Default, &t)
+                .on_click(cx.listener(move |this, _, window, cx| this.add_host_certificate(id, window, cx))),
+        ),
+    )
+    .child(note("Kept in settings.json, on this machine only. Save (⌘S) to use what was changed.", this))
 }
 
 fn note(text: &'static str, this: &Workspace) -> Div {

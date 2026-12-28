@@ -4,7 +4,7 @@
 //! collections/*.postman_collection.json     each a Postman collection v2.1, as Postman exports it
 //! environments/*.postman_environment.json   each a Postman environment
 //! globals.postman_globals.json              the global variables
-//! settings.json                             the look, the open tabs, how requests are sent
+//! settings.json                             the look, the open tabs, how requests are sent, the client certificates by host
 //! history.json                              the last requests that were sent
 //! ```
 //!
@@ -147,6 +147,18 @@ pub struct SavedView {
     pub post: bool,
 }
 
+/// A client certificate for the hosts that match: `api.example.com`, `*.example.com`,
+/// `localhost:8443`. The files are named by their paths.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostCert {
+    pub host: String,
+    pub crt: String,
+    pub key: String,
+    pub pfx: String,
+    pub passphrase: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -168,6 +180,8 @@ pub struct Settings {
     pub follow_redirects: bool,
     /// Seconds a request may take; 0 for no limit.
     pub timeout: u64,
+    /// The client certificates by host, for a request whose collection and folders name none.
+    pub certificates: Vec<HostCert>,
 }
 
 impl Default for Settings {
@@ -186,6 +200,7 @@ impl Default for Settings {
             verify_tls: true,
             follow_redirects: true,
             timeout: 0,
+            certificates: Vec::new(),
         }
     }
 }
