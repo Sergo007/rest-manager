@@ -134,6 +134,11 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// It has changes that closing it would lose. A request in no collection is closed without a question.
+    pub fn unsaved(&self) -> bool {
+        self.dirty && self.target != Target::Scratch
+    }
+
     /// The key of one of the tab's fields.
     pub fn key(&self, name: &str) -> String {
         format!("t{}:{name}", self.id)

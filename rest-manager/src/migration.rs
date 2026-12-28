@@ -67,6 +67,7 @@ impl Workspace {
                 asks: true,
                 confirm: "Migrate".into(),
                 danger: false,
+                more: Vec::new(),
                 on_ok: Rc::new(|this, key, _, cx| this.migrate_postman(key, cx)),
             },
             window,

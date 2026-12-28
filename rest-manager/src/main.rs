@@ -38,6 +38,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Save", app::SaveTab),
                 MenuItem::action("Close Tab", app::CloseTab),
+                MenuItem::action("Close All Tabs", app::CloseAllTabs),
             ],
             disabled: false,
         },

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 actions!(
     rest_manager,
-    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, ToggleConsole, FocusUrl, Import, MigratePostman, SearchTabs]
+    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, CloseAllTabs, ToggleConsole, FocusUrl, Import, MigratePostman, SearchTabs]
 );
 
 /// Something a click does.
@@ -87,6 +87,8 @@ pub struct Prompt {
     pub asks: bool,
     pub confirm: SharedString,
     pub danger: bool,
+    /// Other answers than the main one: their buttons stand between Cancel and it.
+    pub more: Vec<(SharedString, Run)>,
     pub on_ok: Rc<dyn Fn(&mut Workspace, String, &mut Window, &mut Context<Workspace>)>,
 }
 
@@ -380,6 +382,7 @@ impl Workspace {
                     asks: false,
                     confirm: "Close".into(),
                     danger: true,
+                    more: Vec::new(),
                     on_ok: Rc::new(move |this, _, window, cx| {
                         if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
                             this.drop_tab(index, window, cx);
@@ -406,6 +409,84 @@ impl Workspace {
         window.focus(&self.focus, cx);
         self.save_tabs();
         cx.notify();
+    }
+
+    /// Closes every tab. Those with changes stay, and are asked about one after another.
+    pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        let shown = self.tab().map(|tab| tab.id);
+        let (kept, closed): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs).into_iter().partition(Tab::unsaved);
+        for tab in &closed {
+            self.drop_fields(&format!("t{}:", tab.id));
+        }
+        self.tabs = kept;
+        self.active = self.tabs.iter().position(|tab| Some(tab.id) == shown).unwrap_or(0);
+        window.focus(&self.focus, cx);
+        self.save_tabs();
+        cx.notify();
+        self.ask_to_save_next(window, cx);
+    }
+
+    /// Shows the first tab with changes and asks what to do with them; the answer goes on to the next.
+    fn ask_to_save_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = self.tabs.iter().filter(|tab| tab.unsaved()).count();
+        let Some(index) = self.tabs.iter().position(Tab::unsaved) else { return };
+        self.activate(index, window, cx);
+        let (id, name) = (self.tabs[index].id, self.tab_name(&self.tabs[index]));
+        let mut more: Vec<(SharedString, Run)> = vec![(
+            "Don't save".into(),
+            run(move |this, window, cx| {
+                if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
+                    this.drop_tab(index, window, cx);
+                }
+                this.ask_to_save_next(window, cx);
+            }),
+        )];
+        let mut message = format!("{name} has changes that were not saved.");
+        if waiting > 1 {
+            let rest = waiting - 1;
+            message.push_str(&format!(" {rest} more {} with changes.", if rest == 1 { "tab is" } else { "tabs are" }));
+            more.push((
+                "Save all".into(),
+                run(|this, window, cx| {
+                    let ids: Vec<u64> = this.tabs.iter().filter(|tab| tab.unsaved()).map(|tab| tab.id).collect();
+                    for id in ids {
+                        this.save_and_close(id, window, cx);
+                    }
+                }),
+            ));
+        }
+        self.ask(
+            Prompt {
+                title: "Save the changes?".into(),
+                message: message.into(),
+                asks: false,
+                confirm: "Save".into(),
+                danger: false,
+                more,
+                on_ok: Rc::new(move |this, _, window, cx| {
+                    // A tab that could not be saved stays open, and the rest with it.
+                    if this.save_and_close(id, window, cx) {
+                        this.ask_to_save_next(window, cx);
+                    }
+                }),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Saves a tab and closes it; one that could not be saved stays open.
+    fn save_and_close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_tab(id, window, cx);
+        match self.tabs.iter().position(|tab| tab.id == id) {
+            Some(index) if self.tabs[index].dirty => false,
+            Some(index) => {
+                self.drop_tab(index, window, cx);
+                true
+            }
+            None => true,
+        }
     }
 
     /// Closes the tabs of what is no longer there: a deleted request, folder, collection.
@@ -801,6 +882,7 @@ impl Workspace {
             }
         };
         add("Search the open tabs", "View", "list", run(|this, window, cx| this.open_tab_list(window, cx)));
+        add("Close all tabs", "View", "x", run(|this, window, cx| this.close_all_tabs(window, cx)));
         add("New request", "Request", "plus", run(|this, window, cx| this.new_request(None, window, cx)));
         add("Send the request", "Request", "send", run(|this, _, cx| this.send_active(cx)));
         add("Save", "Request", "save", run(|this, window, cx| this.save_active(window, cx)));
@@ -1377,7 +1459,15 @@ impl Workspace {
                                 .child(ui::icon("search", 14., t.placeholder))
                                 .child(field),
                         )
-                        .child(list),
+                        .child(list)
+                        .when(tabs && !self.tabs.is_empty(), |d| {
+                            d.child(
+                                div().flex().flex_none().justify_end().px(px(8.)).py(px(6.)).border_t_1().border_color(t.border_variant).child(
+                                    ui::button("close-all-tabs", "Close all tabs", Kind::Ghost, &t)
+                                        .on_click(cx.listener(|this, _, window, cx| this.close_all_tabs(window, cx))),
+                                ),
+                            )
+                        }),
                 )
                 .into_any_element(),
         )
@@ -1388,6 +1478,20 @@ impl Workspace {
         let t = self.theme;
         let (title, message, asks, confirm, danger) =
             (prompt.title.clone(), prompt.message.clone(), prompt.asks, prompt.confirm.clone(), prompt.danger);
+        let more: Vec<gpui::Stateful<Div>> = prompt
+            .more
+            .iter()
+            .enumerate()
+            .map(|(i, (label, action))| {
+                let action = action.clone();
+                ui::button(format!("prompt-more-{i}"), label.clone(), Kind::Default, &t).on_click(cx.listener(move |this, _, window, cx| {
+                    this.prompt = None;
+                    window.focus(&this.focus, cx);
+                    action(this, window, cx);
+                    cx.notify();
+                }))
+            })
+            .collect();
         let field = asks.then(|| {
             self.input(
                 "prompt",
@@ -1437,6 +1541,7 @@ impl Workspace {
                                     ui::button("prompt-cancel", "Cancel", Kind::Default, &t)
                                         .on_click(cx.listener(|this, _, window, cx| this.escape(window, cx))),
                                 )
+                                .children(more)
                                 .child(
                                     ui::button("prompt-ok", confirm, if danger { Kind::Danger } else { Kind::Primary }, &t)
                                         .on_click(cx.listener(|this, _, window, cx| this.answer(window, cx))),
@@ -1544,6 +1649,11 @@ impl Render for Workspace {
                     this.close_tab(this.active, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| {
+                if this.prompt.is_none() {
+                    this.close_all_tabs(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_request(None, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 if !this.tabs.is_empty() {
@@ -1635,6 +1745,7 @@ pub fn init(cx: &mut App) {
     let key = |keys: &str| -> &'static str { Box::leak(format!("{}-{keys}", if mac { "cmd" } else { "ctrl" }).into_boxed_str()) };
     let mut keys = vec![
         KeyBinding::new(key("w"), CloseTab, None),
+        KeyBinding::new(key("alt-w"), CloseAllTabs, None),
         KeyBinding::new(key("t"), NewTab, None),
         KeyBinding::new(key("n"), NewTab, None),
         KeyBinding::new(key("enter"), SendRequest, None),

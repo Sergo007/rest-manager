@@ -211,6 +211,7 @@ impl Workspace {
                 asks: true,
                 confirm: "Create".into(),
                 danger: false,
+                more: Vec::new(),
                 on_ok: Rc::new(|this, name, _, cx| {
                     this.side = Side::Collections;
                     this.new_collection(&name, cx);
@@ -229,6 +230,7 @@ impl Workspace {
                 asks: true,
                 confirm: "Create".into(),
                 danger: false,
+                more: Vec::new(),
                 on_ok: Rc::new(|this, name, window, cx| {
                     let env = this.new_environment(&name, None);
                     this.side = Side::Environments;
@@ -300,6 +302,7 @@ impl Workspace {
                 asks: true,
                 confirm: "Create".into(),
                 danger: false,
+                more: Vec::new(),
                 on_ok: Rc::new(move |this, name, _, cx| {
                     let uid = this.id();
                     let mut folder = Item::folder(&name);
@@ -328,6 +331,7 @@ impl Workspace {
                 asks: true,
                 confirm: "Rename".into(),
                 danger: false,
+                more: Vec::new(),
                 on_ok: Rc::new(move |this, name, _, cx| {
                     let Some(c) = this.coll_mut(coll) else { return };
                     match c.data.find_mut(uid) {
@@ -387,6 +391,7 @@ impl Workspace {
                 asks: false,
                 confirm: "Delete".into(),
                 danger: true,
+                more: Vec::new(),
                 on_ok: Rc::new(move |this, _, window, cx| {
                     if uid == 0 {
                         if let Some(index) = this.collections.iter().position(|c| c.id == coll) {
@@ -523,6 +528,7 @@ impl Workspace {
                                 asks: false,
                                 confirm: "Delete".into(),
                                 danger: true,
+                                more: Vec::new(),
                                 on_ok: Rc::new(move |this, _, window, cx| {
                                     if let Some(index) = this.environments.iter().position(|e| e.id == env) {
                                         let Env { path, .. } = this.environments.remove(index);
