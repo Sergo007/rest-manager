@@ -5,10 +5,12 @@
 //! sent, the answer, the tests and the variables as the scripts left them. Nothing is written
 //! anywhere: the caller keeps what it wants of it.
 
+pub mod cookies;
 mod dynamic;
 pub mod http;
 mod script;
 
+pub use cookies::{Cookie, Jar};
 pub use http::{Certificate, Clients, HostCertificate, Options, Response, Sent, host_certificate};
 pub use postman_collection::vars::{Scopes, Vars};
 

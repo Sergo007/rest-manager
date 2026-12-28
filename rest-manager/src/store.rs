@@ -6,6 +6,7 @@
 //! globals.postman_globals.json              the global variables
 //! settings.json                             the look, the open tabs, how requests are sent, the client certificates by host
 //! history.json                              the last requests that were sent
+//! cookies.json                              the cookies servers set, and those added by hand or by a script
 //! ```
 //!
 //! The collections and environments are Postman's own files: they can be opened there, kept in
@@ -248,6 +249,21 @@ pub fn save_history(history: &mut Vec<Past>) {
     history.truncate(HISTORY);
     if let Ok(text) = serde_json::to_string(history) {
         let _ = write(&home().join("history.json"), &text);
+    }
+}
+
+/// The cookies of the last run.
+pub fn cookies() -> Vec<rest_engine::Cookie> {
+    std::fs::read_to_string(home().join("cookies.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Best effort, as the settings are: they hold what signs a session in, and are this machine's.
+pub fn save_cookies(cookies: &[rest_engine::Cookie]) {
+    if let Ok(text) = serde_json::to_string_pretty(cookies) {
+        let _ = write(&home().join("cookies.json"), &text);
     }
 }
 

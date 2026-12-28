@@ -1,7 +1,7 @@
 // What a Postman script finds around itself: `pm`, `console`, the legacy `postman` and `tests`,
 // timers. Evaluated once before the scripts of a run. The host gives `__state` (JSON: the
 // variables, the request, the response) and the functions `__log`, `__send`, `__dynamic`,
-// `__btoa`, `__atob`; `__collect()` hands back what the scripts changed.
+// `__btoa`, `__atob`, `__cookies`; `__collect()` hands back what the scripts changed.
 (function (global) {
   const state = JSON.parse(__state);
   const out = { tests: [], error: null, skip: false };
@@ -592,6 +592,88 @@
   }
   const origin_of = (promise) => promise.__origin || origin;
 
+  // cookies: the jar every request shares, asked by address
+
+  const cookieAsk = (ask) => {
+    const got = JSON.parse(__cookies(JSON.stringify(ask)));
+    if (got.error) throw new Error(got.error);
+    return got;
+  };
+  const cookieOf = (kept) => {
+    const cookie = { name: kept.name, value: kept.value, domain: kept.domain, path: kept.path, secure: !!kept.secure, httpOnly: !!kept.httpOnly, hostOnly: !!kept.hostOnly };
+    if (typeof kept.expires === 'number') cookie.expires = new Date(kept.expires * 1000);
+    if (kept.sameSite) cookie.sameSite = kept.sameSite;
+    return cookie;
+  };
+  const addressOf = (url) => replaceIn(url && typeof url === 'object' ? (url.raw !== undefined ? String(url.raw) : String(url)) : String(url === undefined || url === null ? '' : url));
+  const cookiesAt = (url) => cookieAsk({ op: 'list', url: addressOf(url) }).cookies.map(cookieOf);
+  // A cookie as Set-Cookie writes it.
+  function cookieText(given) {
+    const name = String(given.name !== undefined ? given.name : given.key !== undefined ? given.key : '');
+    if (!name) throw new TypeError('pm.cookies: a cookie needs a name');
+    let text = name + '=' + stored(given.value);
+    if (given.domain) text += '; Domain=' + given.domain;
+    if (given.path) text += '; Path=' + given.path;
+    if (given.expires !== undefined && given.expires !== null) {
+      const at = given.expires instanceof Date ? given.expires : new Date(given.expires);
+      if (!isNaN(at.getTime())) text += '; Expires=' + at.toUTCString();
+    }
+    if (typeof given.maxAge === 'number') text += '; Max-Age=' + Math.floor(given.maxAge);
+    if (given.secure) text += '; Secure';
+    if (given.httpOnly) text += '; HttpOnly';
+    if (given.sameSite) text += '; SameSite=' + given.sameSite;
+    return text;
+  }
+  // The callback runs after the rest of the script, as sendRequest's does; without one the answer is a promise's.
+  function later(callback, work) {
+    let error = null, value;
+    try { value = work(); } catch (e) { error = e; }
+    const settled = Promise.resolve().then(() => {
+      if (typeof callback === 'function') {
+        try { callback(error, value); } catch (e) { fail(e, origin_of(settled)); }
+        return value;
+      }
+      if (error) throw error;
+      return value;
+    });
+    settled.__origin = origin;
+    if (typeof callback === 'function') settled.catch(function () {});
+    return settled;
+  }
+  const cookieJar = {
+    get: (url, name, callback) => later(callback, () => {
+      const found = cookiesAt(url).find((cookie) => cookie.name === String(name));
+      return found ? found.value : undefined;
+    }),
+    getAll: (url, options, callback) => later(typeof options === 'function' ? options : callback, () => cookiesAt(url)),
+    set: (url, name, value, callback) => {
+      const whole = name !== null && typeof name === 'object';
+      const done = whole || typeof value === 'function' ? value : callback;
+      return later(done, () => cookieOf(cookieAsk({ op: 'set', url: addressOf(url), text: cookieText(whole ? name : { name: name, value: typeof value === 'function' ? '' : value }) }).cookie));
+    },
+    unset: (url, name, callback) => later(callback, () => { cookieAsk({ op: 'unset', url: addressOf(url), name: String(name) }); }),
+    clear: (url, callback) => later(callback, () => { cookieAsk({ op: 'clear', url: addressOf(url) }); }),
+  };
+  // pm.cookies: those the request's address carries, read from the jar when asked.
+  const here = () => { try { return cookiesAt(wire.url); } catch (e) { return []; } };
+  const cookies = {
+    get: (name) => { const found = here().find((cookie) => cookie.name === String(name)); return found ? found.value : undefined; },
+    one: (name) => here().find((cookie) => cookie.name === String(name)),
+    has: (name, value) => here().some((cookie) => cookie.name === String(name) && (value === undefined || cookie.value === value)),
+    all: () => here(),
+    count: () => here().length,
+    each: (fn) => here().forEach(fn),
+    forEach: (fn) => here().forEach(fn),
+    map: (fn) => here().map(fn),
+    filter: (fn) => here().filter(fn),
+    find: (fn) => here().find(fn),
+    toObject: () => here().reduce((object, cookie) => { object[cookie.name] = cookie.value; return object; }, {}),
+    toJSON: () => here(),
+    toString: () => here().map((cookie) => cookie.name + '=' + cookie.value).join('; '),
+    jar: () => cookieJar,
+    __show: () => show(here()),
+  };
+
   const iterationData = { get: () => undefined, has: () => false, toObject: () => ({}), toJSON: () => ({}), unset: () => {} };
   const variables = {
     get: (key) => { const found = lookup(key); return found ? found.value : undefined; },
@@ -613,7 +695,7 @@
     iterationData: iterationData,
     request: request,
     response: response,
-    cookies: { get: () => undefined, has: () => false, toObject: () => ({}), jar: () => ({ get: (url, name, cb) => cb && cb(null, undefined), set: (url, name, value, cb) => { const done = typeof value === 'function' ? value : cb; if (done) done(null); }, getAll: (url, cb) => cb && cb(null, []), unset: (url, name, cb) => cb && cb(null), clear: (url, cb) => cb && cb(null) }) },
+    cookies: cookies,
     test: test,
     expect: expect,
     sendRequest: sendRequest,
@@ -640,6 +722,7 @@
     clearGlobalVariable: (key) => pm.globals.unset(key),
     clearGlobalVariables: () => pm.globals.clear(),
     getResponseHeader: (key) => response ? response.headers.get(key) : undefined,
+    getResponseCookie: (name) => cookies.one(name),
     setNextRequest: () => {},
   };
   global.tests = {};

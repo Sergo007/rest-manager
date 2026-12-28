@@ -148,6 +148,10 @@ pub struct Workspace {
     /// The open prompt's answer is shown as dots, and forgotten once given.
     pub prompt_secret: bool,
     pub migration: Option<crate::migration::Migration>,
+    /// The cookies' dialog, when it is open.
+    pub cookie_dialog: Option<crate::cookies::Dialog>,
+    /// The jar's revision that `cookies.json` holds.
+    pub cookies_saved: u64,
     pub toasts: Vec<Toast>,
     pub next_id: u64,
     _subscriptions: Vec<Subscription>,
@@ -243,11 +247,14 @@ impl Workspace {
             prompt: None,
             prompt_secret: false,
             migration: None,
+            cookie_dialog: None,
+            cookies_saved: 0,
             toasts: Vec::new(),
             next_id: 0,
             settings,
             _subscriptions: vec![appearance, activation],
         };
+        this.load_cookies();
         let (collections, mut failed) = store::collections();
         for (path, mut data) in collections {
             data.number(&mut this.next_id);
@@ -305,6 +312,9 @@ impl Workspace {
         if cfg!(debug_assertions) && std::env::var_os("REST_MANAGER_TABS_ON_START").is_some() {
             this.open_tab_list(window, cx);
         }
+        if cfg!(debug_assertions) && std::env::var_os("REST_MANAGER_COOKIES_ON_START").is_some() {
+            this.open_cookies(window, cx);
+        }
         if cfg!(debug_assertions) && std::env::var_os("REST_MANAGER_SEND_ON_START").is_some() {
             this.send_active(cx);
         }
@@ -335,6 +345,8 @@ impl Workspace {
 
     /// Five times a second: what a request that is out told the console, and its timer.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        // What a server or a script did to the cookies goes to their file.
+        self.save_cookies();
         if self.tabs.iter().any(|tab| tab.sending.is_some()) {
             self.drain_logs();
             cx.notify();
@@ -697,6 +709,11 @@ impl Workspace {
                 self.set_text("prompt", "", cx);
                 self.prompt_secret = false;
             }
+        } else if let Some(dialog) = self.cookie_dialog.as_mut() {
+            // First out of the cookie that is edited, then out of the dialog.
+            if dialog.editing.take().is_none() {
+                self.cookie_dialog = None;
+            }
         } else {
             self.palette = None;
         }
@@ -939,10 +956,8 @@ impl Workspace {
             cx.notify();
         }));
         add("Switch theme", "View", "sun", run(|this, window, cx| this.cycle_appearance(window, cx)));
-        add("Forget the cookies servers have set", "Sending", "trash", run(|this, _, cx| {
-            this.clients.clear_cookies();
-            this.toast(Tone::Success, "The cookies were forgotten.", cx);
-        }));
+        add("Cookies…", "Sending", "list", run(|this, window, cx| this.open_cookies(window, cx)));
+        add("Forget every cookie", "Sending", "trash", run(|this, _, cx| this.clear_cookies(cx)));
         add("Clear the history", "Sending", "history", run(|this, _, cx| {
             this.history.clear();
             store::save_history(&mut this.history);
@@ -1669,6 +1684,7 @@ impl Render for Workspace {
         let edge = self.sidebar_open.then(|| self.handle(Drag::Sidebar, cx));
         let status_bar = self.status_bar(cx);
         let palette = self.palette_overlay(window, cx);
+        let cookies = crate::cookies::overlay(self, window, cx);
         let prompt = self.prompt_overlay(window, cx);
         let menu = self.floating_menu(window, cx);
         let toasts = self.toasts(cx);
@@ -1685,7 +1701,7 @@ impl Render for Workspace {
             .font_family(theme::FONT)
             .text_size(px(theme::TEXT))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if this.palette.is_some() || this.dropdown.is_some() || this.prompt.is_some() {
+                if this.palette.is_some() || this.dropdown.is_some() || this.prompt.is_some() || this.cookie_dialog.is_some() {
                     this.escape(window, cx);
                 } else if this.tabs.is_empty() {
                     window.remove_window();
@@ -1774,6 +1790,7 @@ impl Render for Workspace {
             .child(div().flex().flex_1().min_h_0().children(sidebar).children(edge).child(body))
             .child(status_bar)
             .children(palette)
+            .children(cookies)
             .children(prompt)
             .children(menu)
             .children(toasts)

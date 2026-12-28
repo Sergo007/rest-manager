@@ -303,6 +303,15 @@ fn sections(this: &mut Workspace, id: u64, cx: &mut Context<Workspace>) -> Div {
             cx.notify();
         })));
     }
+    if tab.target.is_request() {
+        // The cookies are every request's: the link opens them, and counts those this address carries.
+        let carried = this.cookies_of_tab(id).map(|(_, count)| count).filter(|count| *count > 0).map(|count| SharedString::from(count.to_string()));
+        row = row.child(div().flex_1()).child(
+            chip("open-cookies", "Cookies", false, carried, this)
+                .tooltip(ui::tip("The cookies servers set, to see, add and delete. The number is how many this address is sent with"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_cookies(window, cx))),
+        );
+    }
     row
 }
 

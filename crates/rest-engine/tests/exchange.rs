@@ -39,8 +39,9 @@ async fn server() -> String {
                     serde_json::json!({ "line": line, "head": head.to_lowercase(), "body": body }).to_string()
                 };
                 let status = if line.contains("/missing") { "404 Not Found" } else { "200 OK" };
+                let cookie = if line.contains(" /login ") { "Set-Cookie: sid=s1; Path=/; HttpOnly\r\nSet-Cookie: page=p; Max-Age=600\r\n" } else { "" };
                 let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
                     answer.len()
                 );
                 let _ = stream.write_all(reply.as_bytes()).await;
@@ -189,4 +190,61 @@ async fn what_cannot_be_sent_is_said() {
     assert_eq!(outcome.error.unwrap(), "The request was not sent. Pre-request script (request): Error: no");
     let outcome = run(job(&base, Request::new("GET", "{{baseUrl}}/missing")), clients, sink().0).await;
     assert_eq!(outcome.response.unwrap().code, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cookies_are_kept_sent_back_and_open_to_scripts() {
+    let base = server().await;
+    let clients = Arc::new(Clients::default());
+    let (sink, _) = sink();
+
+    // The server sets two; the script after the answer sees them and sets a third.
+    let mut login = job(&base, Request::new("GET", "{{baseUrl}}/login"));
+    login.post = vec![Script {
+        origin: "request".into(),
+        source: r#"
+            pm.test("the answer's cookies are in pm.cookies", () => {
+                pm.expect(pm.cookies.get("sid")).to.equal("s1");
+                pm.expect(pm.cookies.has("page")).to.be.true;
+                pm.expect(pm.cookies.toObject()).to.deep.equal({ page: "p", sid: "s1" });
+            });
+            const jar = pm.cookies.jar();
+            const made = await jar.set(pm.variables.get("baseUrl"), { name: "mine", value: "m 1", httpOnly: true });
+            pm.environment.set("made", made.name + "@" + made.domain + made.path);
+            jar.set("{{baseUrl}}/deep", "byName", "n", (error, cookie) => pm.environment.set("byName", error ? String(error) : cookie.value));
+            jar.get("{{baseUrl}}", "sid", (error, value) => pm.environment.set("got", value));
+            jar.getAll("{{baseUrl}}", (error, all) => pm.environment.set("names", all.map((c) => c.name).sort().join(",")));
+            jar.unset("{{baseUrl}}", "page", (error) => pm.environment.set("unset", String(error)));
+            jar.set("{{baseUrl}}", { name: "far", value: "1", domain: "elsewhere.test" }, (error) => pm.environment.set("refused", error ? "yes" : "no"));
+        "#
+        .into(),
+    }];
+    let outcome = run(login, clients.clone(), sink.clone()).await;
+    assert_eq!(outcome.error, None);
+    assert!(outcome.tests.iter().all(|test| test.passed), "{:?}", outcome.tests);
+    let env = &outcome.scopes.environment;
+    assert_eq!(env["made"], "mine@127.0.0.1/");
+    assert_eq!((env["byName"].as_str(), env["got"].as_str(), env["unset"].as_str(), env["refused"].as_str()), ("n", "s1", "null", "yes"));
+    assert_eq!(env["names"], "byName,mine,page,sid");
+    let names: Vec<String> = clients.jar.all().into_iter().map(|cookie| cookie.name).collect();
+    assert_eq!(names, ["byName", "mine", "sid"]);
+
+    // The next request carries them, and says so in what was sent.
+    let mut next = job(&base, Request::new("GET", "{{baseUrl}}/echo"));
+    next.pre = vec![Script { origin: "request".into(), source: r#"pm.environment.set("before", pm.cookies.get("mine"));"#.into() }];
+    let outcome = run(next, clients.clone(), sink.clone()).await;
+    assert_eq!(outcome.scopes.environment["before"], "m 1");
+    let sent = outcome.sent.unwrap();
+    assert!(sent.headers.contains(&("cookie".to_string(), "byName=n; mine=m 1; sid=s1".to_string())), "{:?}", sent.headers);
+    let echoed: serde_json::Value = serde_json::from_str(&outcome.response.unwrap().text()).unwrap();
+    assert!(echoed["head"].as_str().unwrap().contains("cookie: byname=n; mine=m 1; sid=s1"), "{echoed}");
+
+    // A Cookie header of the request's own is sent in place of the jar's.
+    let mut own = Request::new("GET", "{{baseUrl}}/echo");
+    own.header = Some(vec![Pair::new("Cookie", "only=this")]);
+    let outcome = run(job(&base, own), clients.clone(), sink).await;
+    let echoed: serde_json::Value = serde_json::from_str(&outcome.response.unwrap().text()).unwrap();
+    assert!(echoed["head"].as_str().unwrap().contains("cookie: only=this\r\n"), "{echoed}");
+    clients.jar.clear();
+    assert_eq!(clients.jar.all(), []);
 }

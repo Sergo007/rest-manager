@@ -22,7 +22,7 @@ for one):
 collections/*.postman_collection.json     collection v2.1 (v2.0 is read and written back as v2.1)
 environments/*.postman_environment.json
 globals.postman_globals.json
-settings.json  history.json
+settings.json  history.json  cookies.json
 ```
 
 What a file holds and the app does not show (saved examples, `protocolProfileBehavior`, ids) is written back as it
@@ -54,10 +54,17 @@ roundtrip file.json` checks that for a file.
   host are in `settings.json`. `--cert` and `--key` of a pasted curl command are read, and written by "Copy as curl".
 - **Scripts**: pre-request and post-response, of the collection, the folders and the request, in Postman's order.
   `pm.sendRequest` (callback or `await`), `pm.variables / environment / collectionVariables / globals`,
-  `pm.request` (headers, url, body), `pm.response`, `pm.test`, `pm.expect` (chai's common assertions),
+  `pm.request` (headers, url, body), `pm.response`, `pm.cookies`, `pm.test`, `pm.expect` (chai's common assertions),
   `pm.execution.skipRequest`, `console.*`, `setTimeout`, `atob`/`btoa`, dynamic variables (`{{$guid}}`,
   `{{$timestamp}}`, `{{$randomInt}}`…), and the legacy `postman.*`, `tests[...]`, `responseBody`.
   What a script sets in the environment, the collection or the globals is written to their files.
+- **Cookies**: what servers set is kept (in `cookies.json`, between runs too) and sent back to its domain and path,
+  with the requests of scripts as well; a request with a `Cookie` header of its own is sent with that one instead.
+  "Cookies" at the end of a request's sections (or ⌘K → "Cookies…") lists them by domain, to add, edit as
+  `name=value; Path=/; Expires=…; Secure; HttpOnly` and delete; the number beside it is how many the address is sent
+  with. Scripts have `pm.cookies` (`get`, `has`, `toObject`) for the request's address and `pm.cookies.jar()`
+  (`set`, `get`, `getAll`, `unset`, `clear`, each with a callback or `await`); there is no allowlist of domains, a
+  script reaches every cookie. `cookies.json` holds what signs sessions in: keep it out of git.
 - **Response**: status, time, size; the body laid out (JSON keeps every digit and its key order) or raw, headers,
   test results, and what was actually sent. Save the body to a file; save the answer as an example of the request;
   look at the examples a collection came with.

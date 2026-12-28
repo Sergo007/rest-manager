@@ -9,6 +9,7 @@
 mod app;
 mod assets;
 mod code_edit;
+mod cookies;
 mod curl;
 mod json;
 mod line_edit;

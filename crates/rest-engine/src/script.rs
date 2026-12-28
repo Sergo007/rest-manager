@@ -127,6 +127,50 @@ fn send(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValu
     Ok(string(answer.to_string()))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CookieAsk {
+    /// `list`, `set`, `unset`, `clear`.
+    op: String,
+    url: String,
+    name: String,
+    /// The cookie to set, as `Set-Cookie` writes one.
+    text: String,
+}
+
+/// `pm.cookies` and `pm.cookies.jar()`: the jar the requests share, asked by address.
+fn cookies(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let given = text(args, 0, context)?;
+    let answer = LIVE.with(|live| {
+        let live = live.borrow();
+        let Some(live) = live.as_ref() else { return serde_json::json!({ "error": "No host." }) };
+        let ask: CookieAsk = match serde_json::from_str(&given) {
+            Ok(ask) => ask,
+            Err(error) => return serde_json::json!({ "error": format!("pm.cookies: {error}") }),
+        };
+        let Some(url) = crate::cookies::address(&ask.url) else {
+            return serde_json::json!({ "error": format!("pm.cookies: \"{}\" is not an address.", ask.url) });
+        };
+        let jar = &live.host.clients.jar;
+        match ask.op.as_str() {
+            "set" => match jar.set_text(&ask.text, &url, true) {
+                Some(cookie) => serde_json::json!({ "cookie": cookie }),
+                None => serde_json::json!({ "error": format!("pm.cookies: \"{}\" is not a cookie {} can have.", ask.text, url.host_str().unwrap_or("")) }),
+            },
+            "unset" => {
+                jar.remove_for(&url, Some(&ask.name));
+                serde_json::json!({})
+            }
+            "clear" => {
+                jar.remove_for(&url, None);
+                serde_json::json!({})
+            }
+            _ => serde_json::json!({ "cookies": jar.for_url(&url) }),
+        }
+    });
+    Ok(string(answer.to_string()))
+}
+
 fn dynamic_value(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     Ok(string(dynamic::value(&text(args, 0, context)?).unwrap_or_default()))
 }
@@ -213,9 +257,10 @@ fn run_here(scripts: Vec<Script>, state: State) -> Ran {
         "response": response.as_ref().map(response_json),
     });
     let mut context = Context::default();
-    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 5] = [
+    let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 6] = [
         (js_string!("__log"), 2, log),
         (js_string!("__send"), 1, send),
+        (js_string!("__cookies"), 1, cookies),
         (js_string!("__dynamic"), 1, dynamic_value),
         (js_string!("__btoa"), 1, btoa),
         (js_string!("__atob"), 1, atob),

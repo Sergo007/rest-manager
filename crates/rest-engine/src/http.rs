@@ -1,6 +1,7 @@
 //! The request on the network: a [`Wire`] with its variables filled in goes out through reqwest,
 //! and what was sent and what came back are told.
 
+use crate::cookies::Jar;
 use crate::{Field, Wire};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -174,16 +175,12 @@ async fn identity(certificate: &Certificate) -> Result<Vec<u8>, String> {
 }
 
 /// The HTTP clients, one for each way of connecting, with the cookies they share.
+#[derive(Default)]
 pub struct Clients {
-    jar: Mutex<Arc<reqwest::cookie::Jar>>,
+    /// The cookies servers set, and those set by hand or by a script.
+    pub jar: Arc<Jar>,
     /// By whether TLS is verified, whether redirects are followed, and the client certificate.
     built: Mutex<HashMap<(bool, bool, Option<Vec<u8>>), reqwest::Client>>,
-}
-
-impl Default for Clients {
-    fn default() -> Self {
-        Clients { jar: Mutex::new(Arc::new(reqwest::cookie::Jar::default())), built: Mutex::default() }
-    }
 }
 
 impl Clients {
@@ -193,9 +190,8 @@ impl Clients {
         if let Some(client) = built.get(&key) {
             return Ok(client.clone());
         }
-        let jar = self.jar.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut builder = reqwest::Client::builder()
-            .cookie_provider(jar)
+            .cookie_provider(self.jar.clone())
             .danger_accept_invalid_certs(!options.verify_tls)
             .redirect(if options.follow_redirects { reqwest::redirect::Policy::limited(10) } else { reqwest::redirect::Policy::none() });
         if let Some(pem) = &key.2 {
@@ -208,12 +204,6 @@ impl Clients {
             .map_err(|e| format!("The HTTP client could not start: {}", chain(&e)))?;
         built.insert(key, client.clone());
         Ok(client)
-    }
-
-    /// Forgets every cookie the servers set.
-    pub fn clear_cookies(&self) {
-        *self.jar.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(reqwest::cookie::Jar::default());
-        self.built.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -344,6 +334,12 @@ async fn exchange(wire: &Wire, options: &Options, clients: &Clients, sent: &mut 
     }
     default(&mut headers, sent, "user-agent", concat!("rest-manager/", env!("CARGO_PKG_VERSION")));
     default(&mut headers, sent, "accept", "*/*");
+    // The client adds the jar's cookies itself, unless the request has a Cookie header of its own.
+    if !headers.contains_key("cookie")
+        && let Some(cookies) = clients.jar.header(&url)
+    {
+        sent.headers.push(("cookie".into(), cookies));
+    }
 
     // The job's own certificate, or the one its host has; a server reached without TLS asks for none.
     let certificate = (url.scheme() == "https")
