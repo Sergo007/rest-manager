@@ -12,8 +12,8 @@
 
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, EntityId, FocusHandle, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout, Window, fill, point,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, SharedString, StyledText, TextLayout, Window, fill, point,
 };
 use std::cell::RefCell;
 
