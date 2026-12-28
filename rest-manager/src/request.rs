@@ -288,6 +288,7 @@ fn sections(this: &mut Workspace, id: u64, cx: &mut Context<Workspace>) -> Div {
             if let Some(tab) = this.tab_by_id(id) {
                 tab.section = section;
             }
+            this.remember_view(id);
             cx.notify();
         })));
     }
@@ -729,6 +730,7 @@ fn scripts(this: &mut Workspace, id: u64, window: &mut Window, cx: &mut Context<
             if let Some(tab) = this.tab_by_id(id) {
                 tab.post_shown = post;
             }
+            this.remember_view(id);
             cx.notify();
         })
     };

@@ -53,6 +53,46 @@ pub enum Section {
     Variables,
 }
 
+impl Section {
+    /// The section a tab opens at, when no other was chosen for what it shows.
+    pub fn first(target: Target) -> Self {
+        match target {
+            Target::Request { .. } | Target::Scratch => Section::Params,
+            Target::Environment { .. } | Target::Globals => Section::Variables,
+            Target::Folder { .. } | Target::Collection { .. } => Section::Overview,
+        }
+    }
+
+    /// Whether a tab of `target` has the section.
+    pub fn fits(self, target: Target) -> bool {
+        match target {
+            Target::Request { .. } | Target::Scratch => self != Section::Variables,
+            Target::Collection { .. } => matches!(self, Section::Overview | Section::Variables | Section::Auth | Section::Scripts),
+            Target::Folder { .. } => matches!(self, Section::Overview | Section::Auth | Section::Scripts),
+            Target::Environment { .. } | Target::Globals => self == Section::Variables,
+        }
+    }
+
+    /// The name the settings keep it under.
+    pub fn name(self) -> &'static str {
+        match self {
+            Section::Params => "params",
+            Section::Auth => "auth",
+            Section::Headers => "headers",
+            Section::Body => "body",
+            Section::Scripts => "scripts",
+            Section::Overview => "overview",
+            Section::Variables => "variables",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        [Section::Params, Section::Auth, Section::Headers, Section::Body, Section::Scripts, Section::Overview, Section::Variables]
+            .into_iter()
+            .find(|section| section.name() == name)
+    }
+}
+
 /// The parts of what came back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -425,7 +465,7 @@ impl Workspace {
             id,
             target,
             dirty: false,
-            section: if target.is_request() { Section::Params } else if matches!(target, Target::Environment { .. } | Target::Globals) { Section::Variables } else { Section::Overview },
+            section: Section::first(target),
             method: "GET".into(),
             query: Vec::new(),
             path: Vec::new(),
@@ -601,6 +641,38 @@ impl Workspace {
     }
 
     /// Shows a tab that is open on `target`, if there is one.
+    /// Where the section last looked at is kept: the collection and the item, 0 for the collection itself.
+    fn view_key(target: Target) -> Option<(u64, u64)> {
+        match target {
+            Target::Request { coll, item } | Target::Folder { coll, item } => Some((coll, item)),
+            Target::Collection { coll } => Some((coll, 0)),
+            _ => None,
+        }
+    }
+
+    /// Keeps the section the tab shows, for when what it shows is opened again.
+    pub fn remember_view(&mut self, tab: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab) else { return };
+        let Some(key) = Self::view_key(tab.target) else { return };
+        if tab.section == Section::first(tab.target) && !tab.post_shown {
+            self.views.remove(&key);
+        } else {
+            self.views.insert(key, (tab.section, tab.post_shown));
+        }
+        self.save_tabs();
+    }
+
+    /// Shows a tab that was just opened at the section last looked at.
+    fn recall_view(&mut self, index: usize) {
+        let target = self.tabs[index].target;
+        if let Some(&(section, post)) = Self::view_key(target).and_then(|key| self.views.get(&key)) {
+            if section.fits(target) {
+                self.tabs[index].section = section;
+            }
+            self.tabs[index].post_shown = post;
+        }
+    }
+
     fn show_open(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.tabs.iter().position(|tab| tab.target == target) {
             Some(index) => {
@@ -635,6 +707,7 @@ impl Workspace {
         self.fill_request(index, &request, cx);
         self.fill_scripts(index, events.as_ref());
         self.tabs[index].examples = examples;
+        self.recall_view(index);
         self.save_tabs();
     }
 
@@ -676,6 +749,7 @@ impl Workspace {
         self.fill_auth(index, auth.as_ref(), cx);
         self.fill_scripts(index, events.as_ref());
         self.tabs[index].variables = self.rows_from(id, &variables, true, cx);
+        self.recall_view(index);
         self.save_tabs();
     }
 

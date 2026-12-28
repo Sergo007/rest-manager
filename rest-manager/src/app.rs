@@ -4,8 +4,8 @@
 use crate::code_edit::{self, CodeEdit, Syntax};
 use crate::line_edit::LineEdit;
 use crate::selectable;
-use crate::store::{self, Past, SavedTab, Settings};
-use crate::tab::{Tab, Target};
+use crate::store::{self, Past, SavedTab, SavedView, Settings};
+use crate::tab::{Section, Tab, Target};
 use crate::theme::{self, Theme};
 use crate::ui::{self, Kind, Look, Tone};
 use crate::widgets::{Dropdown, Input, Opt};
@@ -126,6 +126,9 @@ pub struct Workspace {
     pub side: Side,
     /// The collections and folders whose content the tree shows, by id.
     pub expanded: HashSet<u64>,
+    /// The section last looked at, and whether the post-response script was shown, by collection
+    /// and item (0 for the collection itself).
+    pub views: HashMap<(u64, u64), (Section, bool)>,
     /// The tree's rows as they are drawn; made again when `tree_stale`.
     pub tree: Vec<crate::sidebar::TreeRow>,
     pub tree_stale: bool,
@@ -224,6 +227,7 @@ impl Workspace {
             sidebar_open: true,
             side: Side::Collections,
             expanded: HashSet::new(),
+            views: HashMap::new(),
             tree: Vec::new(),
             tree_stale: true,
             tree_hover: None,
@@ -266,6 +270,19 @@ impl Workspace {
                     if let Some(folder) = found {
                         this.expanded.insert(folder.uid);
                     }
+                }
+            }
+            for view in this.settings.views.iter().filter(|view| view.file == file) {
+                // The item at that place, if the file still has one there.
+                let mut items = Some(data.item.as_slice());
+                let mut uid = Some(0);
+                for index in &view.place {
+                    let found = items.and_then(|items| items.get(*index));
+                    uid = found.map(|item| item.uid);
+                    items = found.and_then(|item| item.item.as_deref());
+                }
+                if let (Some(uid), Some(section)) = (uid, Section::named(&view.section)) {
+                    this.views.insert((id, uid), (section, view.post));
                 }
             }
             this.collections.push(Coll { id, path, data });
@@ -552,8 +569,18 @@ impl Workspace {
             }
             folders(&c.data.item, &self.expanded, &mut Vec::new(), &file, &mut expanded);
         }
-        if self.settings.tabs != saved || self.settings.active != active || self.settings.expanded != expanded {
+        let mut views: Vec<SavedView> = self
+            .views
+            .iter()
+            .filter_map(|(&(coll, item), &(section, post))| {
+                let place = if item == 0 { Vec::new() } else { self.place_of(coll, item)? };
+                Some(SavedView { file: file_name(&self.coll(coll)?.path), place, section: section.name().into(), post })
+            })
+            .collect();
+        views.sort_by(|a, b| (&a.file, &a.place).cmp(&(&b.file, &b.place)));
+        if self.settings.tabs != saved || self.settings.active != active || self.settings.expanded != expanded || self.settings.views != views {
             self.settings.tabs = saved;
+            self.settings.views = views;
             self.settings.active = active;
             self.settings.expanded = expanded;
             self.settings.save();

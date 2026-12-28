@@ -133,6 +133,20 @@ pub struct SavedTab {
     pub place: Vec<usize>,
 }
 
+/// The part of a request, a folder or a collection that was last looked at, shown again when
+/// it is opened.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedView {
+    pub file: String,
+    /// The index at every level; empty for the collection itself.
+    pub place: Vec<usize>,
+    /// The section's name, as [`crate::tab::Section::name`] gives it.
+    pub section: String,
+    /// The Scripts section showed the post-response script.
+    pub post: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -146,6 +160,8 @@ pub struct Settings {
     pub environment: String,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
+    /// The sections last looked at, for what is not shown at its first one.
+    pub views: Vec<SavedView>,
     /// The collections whose trees are open, by file.
     pub expanded: Vec<String>,
     pub verify_tls: bool,
@@ -165,6 +181,7 @@ impl Default for Settings {
             environment: String::new(),
             tabs: Vec::new(),
             active: 0,
+            views: Vec::new(),
             expanded: Vec::new(),
             verify_tls: true,
             follow_redirects: true,
