@@ -86,6 +86,7 @@ roundtrip file.json` checks that for a file.
 | ⌘B / ⌘J | Sidebar, console |
 | ⌘O | Import |
 | ⌘/ , Tab, ⇧Tab | In an editor: comment lines, indent, outdent |
+| ⌥⌘[ / ⌥⌘] | In an editor: fold the block the caret is in, unfold it (or the arrow beside the line's number) |
 
 ## What Postman does and this does not (yet)
 

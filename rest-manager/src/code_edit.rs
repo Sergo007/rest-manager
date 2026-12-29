@@ -2,6 +2,9 @@
 //! view are shaped and painted (a uniform list), so a response of a few megabytes scrolls as a
 //! short one does. Lines do not wrap: a long one scrolls sideways, by characters.
 //!
+//! A block in brackets folds into its first line (JSON and scripts): the lines of the list are
+//! then the lines that are not hidden, and a row of it is not the line of the same number.
+//!
 //! The state ([`CodeEdit`]) knows nothing of the window; [`view`] draws it and wires the mouse
 //! and the keyboard for an editor that lives somewhere in the [`Workspace`].
 
@@ -11,6 +14,7 @@
 use crate::app::{Run, Workspace};
 use crate::scrollbar::Scrollbar;
 use crate::theme::{self, Theme};
+use crate::ui;
 use gpui::{
     App, Bounds, ClipboardItem, Context, DispatchPhase, Div, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollEvent, ScrollStrategy, SharedString, Stateful, TextAlign, TextRun,
@@ -26,7 +30,9 @@ const SIZE: f32 = 12.;
 /// The width of a character of the monospace font at `SIZE`, for what fits a line. The caret
 /// and the mouse use the shaped text, not this.
 const ADVANCE: f32 = 7.23;
-const GUTTER: f32 = 46.;
+const GUTTER: f32 = 50.;
+/// The part of the gutter, after the number, where a block is folded.
+const MARK: f32 = 14.;
 /// Typing that pauses for less than this undoes as one step.
 const RUN: Duration = Duration::from_millis(700);
 /// Undo steps kept, and the size of text above which only a few are.
@@ -68,8 +74,19 @@ struct Area {
     width: Pixels,
 }
 
+/// A folded block: the lines after `start`, up to `last`, are hidden.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fold {
+    start: usize,
+    last: usize,
+    /// The last hidden line is the one that closes the block: it is shown after the first.
+    closed: bool,
+}
+
 pub struct CodeEdit {
     lines: Vec<String>,
+    /// By their first lines. One inside another stays, for when the outer one opens.
+    folds: Vec<Fold>,
     caret: Pos,
     /// The other end of the selection; the caret when nothing is selected.
     anchor: Pos,
@@ -106,12 +123,42 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
+/// The brackets of a line that have no pair in it: how many close a block of the lines above,
+/// and how many open one. As with the colours, a line is read by itself.
+fn balance(line: &str, syntax: Syntax) -> (usize, usize) {
+    if !matches!(syntax, Syntax::Json | Syntax::Js) {
+        return (0, 0);
+    }
+    let (mut closes, mut opens) = (0, 0);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => break,
+            '"' | '\'' | '`' if c == '"' || syntax == Syntax::Js => {
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
+                        chars.next();
+                    } else if inner == c {
+                        break;
+                    }
+                }
+            }
+            '{' | '[' => opens += 1,
+            '}' | ']' if opens > 0 => opens -= 1,
+            '}' | ']' => closes += 1,
+            _ => {}
+        }
+    }
+    (closes, opens)
+}
+
 impl CodeEdit {
     pub fn new(text: &str, syntax: Syntax, focus: FocusHandle) -> Self {
         let list = UniformListScrollHandle::new();
         let bar = Scrollbar::for_handle(list.0.borrow().base_handle.clone());
         let mut edit = CodeEdit {
             lines: Vec::new(),
+            folds: Vec::new(),
             caret: (0, 0),
             anchor: (0, 0),
             wanted: None,
@@ -143,6 +190,7 @@ impl CodeEdit {
     fn fill(&mut self, text: &str) {
         self.lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line).to_string()).collect();
         self.size = text.len();
+        self.folds.clear();
         self.caret = (0, 0);
         self.anchor = (0, 0);
         self.wanted = None;
@@ -169,6 +217,7 @@ impl CodeEdit {
         if self.lines.len() > 20_000 {
             let cut = self.lines.len() - 15_000;
             self.lines.drain(..cut);
+            self.folds.clear();
             self.caret.0 = self.caret.0.saturating_sub(cut);
             self.anchor.0 = self.anchor.0.saturating_sub(cut);
         }
@@ -176,7 +225,7 @@ impl CodeEdit {
             let last = self.lines.len() - 1;
             self.caret = (last, 0);
             self.anchor = self.caret;
-            self.list.scroll_to_item(last, ScrollStrategy::Top);
+            self.list.scroll_to_item(self.row_of(last), ScrollStrategy::Top);
         }
     }
 
@@ -194,6 +243,160 @@ impl CodeEdit {
 
     pub fn caret(&self) -> Pos {
         self.caret
+    }
+
+    // Folding
+
+    /// The block that the line opens, as a fold; `None` when it opens none, or nothing closes it.
+    fn fold_at(&self, start: usize) -> Option<Fold> {
+        let mut depth = balance(self.lines.get(start)?, self.syntax).1;
+        if depth == 0 {
+            return None;
+        }
+        for (index, line) in self.lines.iter().enumerate().skip(start + 1) {
+            let (closes, opens) = balance(line, self.syntax);
+            if closes >= depth {
+                // A line that closes the block and opens the next (`} else {`) stays in view.
+                let closed = opens == 0 && line.trim_start().starts_with(['}', ']']);
+                let last = if closed { index } else { index - 1 };
+                return (last > start).then_some(Fold { start, last, closed });
+            }
+            depth = depth - closes + opens;
+        }
+        None
+    }
+
+    /// Whether the line has a block to fold: by the line alone, it is asked for every row drawn.
+    fn opens(&self, line: usize) -> bool {
+        line + 1 < self.lines.len() && balance(&self.lines[line], self.syntax).1 > 0
+    }
+
+    fn folded(&self, line: usize) -> Option<Fold> {
+        self.folds.iter().find(|fold| fold.start == line).copied()
+    }
+
+    /// The folds that hide lines by themselves: not those inside another.
+    fn outer(&self) -> impl Iterator<Item = &Fold> {
+        let mut until = None;
+        self.folds.iter().filter(move |fold| {
+            if until.is_some_and(|until| fold.start <= until) {
+                return false;
+            }
+            until = Some(fold.last);
+            true
+        })
+    }
+
+    fn hidden(&self, line: usize) -> bool {
+        self.outer().any(|fold| fold.start < line && line <= fold.last)
+    }
+
+    /// The lines in view: the rows of the list.
+    fn rows(&self) -> usize {
+        self.lines.len().saturating_sub(self.outer().map(|fold| fold.last - fold.start).sum()).max(1)
+    }
+
+    /// The row a line is drawn in; a hidden line's is that of the line it is folded into.
+    fn row_of(&self, line: usize) -> usize {
+        line - self.outer().take_while(|fold| fold.start < line).map(|fold| fold.last.min(line) - fold.start).sum::<usize>()
+    }
+
+    fn line_of(&self, row: usize) -> usize {
+        let mut line = row;
+        for fold in self.outer() {
+            if fold.start >= line {
+                break;
+            }
+            line += fold.last - fold.start;
+        }
+        line.min(self.lines.len() - 1)
+    }
+
+    /// Opens every fold that hides the caret.
+    fn unhide(&mut self) {
+        let line = self.caret.0;
+        if self.hidden(line) {
+            self.folds.retain(|fold| !(fold.start < line && line <= fold.last));
+        }
+    }
+
+    /// Folds the block that a line opens, or opens it again.
+    pub fn toggle(&mut self, line: usize) {
+        if let Some(at) = self.folds.iter().position(|fold| fold.start == line) {
+            self.folds.remove(at);
+        } else if let Some(fold) = self.fold_at(line) {
+            let at = self.folds.partition_point(|other| other.start < line);
+            self.folds.insert(at, fold);
+            // A caret that was in the block waits at the end of what is left of it.
+            let inside = |pos: Pos| fold.start < pos.0 && pos.0 <= fold.last;
+            if inside(self.caret) || inside(self.anchor) {
+                self.caret = (line, chars(&self.lines[line]));
+                self.anchor = self.caret;
+            }
+        }
+    }
+
+    /// The line that opens the block a line is in (the block it closes, for one that closes one).
+    fn enclosing(&self, row: usize) -> Option<usize> {
+        let mut need = balance(&self.lines[row], self.syntax).0.saturating_sub(1);
+        for index in (0..row).rev() {
+            let (closes, opens) = balance(&self.lines[index], self.syntax);
+            if opens > need {
+                return Some(index);
+            }
+            need = need - opens + closes;
+        }
+        None
+    }
+
+    /// The keys: folds the block the caret is in, or opens the one folded into the caret's line.
+    fn fold_here(&mut self, fold: bool) {
+        let row = self.caret.0;
+        let is_folded = self.folded(row).is_some();
+        if !fold && is_folded {
+            self.toggle(row);
+        } else if fold
+            && !is_folded
+            && let Some(start) = Some(row).filter(|row| self.opens(*row)).or_else(|| self.enclosing(row))
+            && self.folded(start).is_none()
+        {
+            self.toggle(start);
+        }
+        self.reveal();
+    }
+
+    /// The lines an edit is about to touch, and how many lines there are: for [`Self::refold`].
+    fn touched(&self) -> (usize, usize, usize) {
+        (self.caret.0.min(self.anchor.0), self.caret.0.max(self.anchor.0), self.lines.len())
+    }
+
+    /// After an edit, the folds follow the text: those below it move with their lines, those it
+    /// touched are found again from their first lines, and one whose block is gone opens.
+    fn refold(&mut self, (top, bottom, count): (usize, usize, usize)) {
+        if self.folds.is_empty() {
+            return;
+        }
+        let now = self.lines.len();
+        let moved = |line: usize| (line + now).checked_sub(count);
+        for fold in std::mem::take(&mut self.folds) {
+            let kept = if fold.last + 1 < top {
+                Some(fold)
+            } else if fold.start > bottom + 1 {
+                moved(fold.start).zip(moved(fold.last)).map(|(start, last)| Fold { start, last, ..fold })
+            } else if fold.start > top && fold.start <= bottom {
+                None
+            } else if fold.start > bottom || (fold.start == top && self.caret.0 < top) {
+                // The line after the edit, or one joined to the line above it.
+                moved(fold.start).and_then(|start| self.fold_at(start))
+            } else {
+                // The first line may have been pushed down by lines put in before it.
+                let pushed = (fold.start == top && now > count).then(|| fold.start + now - count);
+                self.fold_at(fold.start).or_else(|| pushed.and_then(|start| self.fold_at(start)))
+            };
+            self.folds.extend(kept.filter(|fold| fold.last < now));
+        }
+        self.folds.sort_by_key(|fold| fold.start);
+        self.folds.dedup_by_key(|fold| fold.start);
     }
 
     // The selection
@@ -214,6 +417,7 @@ impl CodeEdit {
 
     fn move_to(&mut self, to: Pos, extend: bool) {
         self.caret = self.clamp(to);
+        self.unhide();
         if !extend {
             self.anchor = self.caret;
         }
@@ -298,8 +502,11 @@ impl CodeEdit {
 
     /// Replaces what is selected (or adds at the caret) as one undo step.
     pub fn insert(&mut self, text: &str) {
+        let was = self.touched();
         self.record(false);
         self.put(text);
+        self.refold(was);
+        self.unhide();
         self.reveal();
     }
 
@@ -369,6 +576,7 @@ impl CodeEdit {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         let Some(snap) = from.pop() else { return false };
         to.push(Snap { lines: std::mem::replace(&mut self.lines, snap.lines), caret: self.caret });
+        self.folds.clear();
         self.caret = self.clamp(snap.caret);
         self.anchor = self.caret;
         self.reveal();
@@ -453,11 +661,31 @@ impl CodeEdit {
         clipboard: Option<String>,
         copied: &mut Option<String>,
     ) -> Did {
+        let was = self.touched();
+        let did = self.apply(key, key_char, mods, clipboard, copied);
+        if did == Did::Edited {
+            self.refold(was);
+            self.unhide();
+            self.reveal();
+        }
+        did
+    }
+
+    fn apply(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        mods: Mods,
+        clipboard: Option<String>,
+        copied: &mut Option<String>,
+    ) -> Did {
         let Mods { command, word, shift } = mods;
         let typed = key_char.is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control));
         let (row, col) = self.caret;
         let last = self.lines.len() - 1;
         let count = chars(&self.lines[row]);
+        // Up, down, and over a line's end go by the lines in view: a folded block is stepped over.
+        let (at, rows) = (self.row_of(row), self.rows());
 
         // Moving
         let to = match key {
@@ -471,9 +699,9 @@ impl CodeEdit {
                 let (from, to) = self.span().expect("a selection");
                 Some(if key == "left" { from } else { to })
             }
-            "left" if col == 0 => Some(if row > 0 { (row - 1, usize::MAX) } else { (0, 0) }),
+            "left" if col == 0 => Some(if at > 0 { (self.line_of(at - 1), usize::MAX) } else { (0, 0) }),
             "left" => Some((row, col - 1)),
-            "right" if col >= count => Some(if row < last { (row + 1, 0) } else { (row, count) }),
+            "right" if col >= count => Some(if at + 1 < rows { (self.line_of(at + 1), 0) } else { (row, count) }),
             "right" => Some((row, col + 1)),
             "home" => {
                 // To the first character of the line's text, then to the line's start.
@@ -485,11 +713,11 @@ impl CodeEdit {
                 let wanted = self.wanted.unwrap_or(col);
                 let step = if key.starts_with("page") { self.page() } else { 1 };
                 let target = if key.ends_with("up") {
-                    if row == 0 { Some((0, 0)) } else { Some((row.saturating_sub(step), wanted)) }
-                } else if row == last {
-                    Some((last, count))
+                    if at == 0 { Some((0, 0)) } else { Some((self.line_of(at.saturating_sub(step)), wanted)) }
+                } else if at + 1 >= rows {
+                    Some((row, count))
                 } else {
-                    Some(((row + step).min(last), wanted))
+                    Some((self.line_of((at + step).min(rows - 1)), wanted))
                 };
                 if let Some(to) = target {
                     self.move_to(to, shift);
@@ -518,6 +746,10 @@ impl CodeEdit {
             }
             // Send, save: the window's shortcuts.
             "enter" if command => return Did::Pass,
+            "[" | "]" if command && word => {
+                self.fold_here(key == "[");
+                return Did::Moved;
+            }
             _ if self.read_only => return if command || key == "tab" { Did::Pass } else { Did::Moved },
             "x" if command => {
                 *copied = self.selected();
@@ -626,7 +858,7 @@ impl CodeEdit {
     /// Scrolls so that the caret is in view.
     fn reveal(&mut self) {
         let (row, col) = self.caret;
-        self.list.scroll_to_item(row, ScrollStrategy::Top);
+        self.list.scroll_to_item(self.row_of(row), ScrollStrategy::Top);
         let columns = self.columns();
         if col < self.scroll {
             self.scroll = col.saturating_sub(4);
@@ -640,7 +872,7 @@ impl CodeEdit {
         let handle = self.list.0.borrow().base_handle.clone();
         let top = handle.bounds().origin.y + handle.offset().y;
         let row = (f32::from(position.y - top) / LINE).floor().max(0.) as usize;
-        let row = row.min(self.lines.len() - 1);
+        let row = self.line_of(row.min(self.rows() - 1));
         let shown: String = self.lines[row].chars().skip(self.scroll).take(self.columns() + 2).map(display).collect();
         let run = TextRun {
             len: shown.len(),
@@ -665,7 +897,9 @@ impl CodeEdit {
             2 => self.select_word(at),
             _ => {
                 self.anchor = (at.0, 0);
-                self.caret = if at.0 + 1 < self.lines.len() { (at.0 + 1, 0) } else { (at.0, chars(&self.lines[at.0])) };
+                // The line, with what is folded into it.
+                let next = self.row_of(at.0) + 1;
+                self.caret = if next < self.rows() { (self.line_of(next), 0) } else { self.end() };
             }
         }
         self.wanted = None;
@@ -755,7 +989,7 @@ impl CodeEdit {
         let handle = self.list.0.borrow().base_handle.clone();
         let first = (f32::from(-handle.offset().y) / LINE).max(0.) as usize;
         let count = (f32::from(handle.bounds().size.height) / LINE) as usize + 2;
-        self.lines.iter().skip(first).take(count).map(|line| chars(line)).max().unwrap_or(0)
+        (first..(first + count).min(self.rows())).map(|row| chars(&self.lines[self.line_of(row)])).max().unwrap_or(0)
     }
 }
 
@@ -904,6 +1138,8 @@ struct Row {
     /// The selected part of what is shown, in characters, and whether it runs on to the next line.
     selected: Option<(usize, usize, bool)>,
     caret: Option<usize>,
+    /// What stands for the block folded into the line, after its text.
+    tail: Option<String>,
 }
 
 impl CodeEdit {
@@ -918,7 +1154,11 @@ impl CodeEdit {
             (start.clamp(from, to) - from, end.clamp(from, to) - from, index < hi.0)
         });
         let caret = (focused && self.caret.0 == index && self.caret.1 >= from && self.caret.1 <= to).then(|| self.caret.1 - from);
-        Row { shown: line[from..to].iter().copied().map(display).collect(), paints: all[from..to].to_vec(), selected, caret }
+        let tail = self.folded(index).filter(|_| to == line.len()).map(|fold| match fold.closed {
+            true => format!(" … {}", self.lines[fold.last].trim().chars().take(40).map(display).collect::<String>()),
+            false => " …".to_string(),
+        });
+        Row { shown: line[from..to].iter().copied().map(display).collect(), paints: all[from..to].to_vec(), selected, caret, tail }
     }
 }
 
@@ -928,7 +1168,14 @@ fn paint_row(row: Row, t: Theme, placeholder: Option<SharedString>, bounds: Boun
             let count = placeholder.chars().count();
             (placeholder, vec![Paint::Comment; count])
         }
-        None => (row.shown.clone().into(), row.paints),
+        None => {
+            let (mut text, mut paints) = (row.shown.clone(), row.paints);
+            if let Some(tail) = &row.tail {
+                text.push_str(tail);
+                paints.resize(paints.len() + chars(tail), Paint::Muted);
+            }
+            (text.into(), paints)
+        }
     };
     // Runs of one colour, measured in bytes.
     let mut runs: Vec<TextRun> = Vec::new();
@@ -983,23 +1230,28 @@ pub fn view(
     let dragging = edit.dragging;
     let focused = edit.focus.is_focused(window);
     let (handle, list, bar) = (edit.focus.clone(), edit.list.clone(), edit.bar.clone());
-    let (count, read_only) = (edit.lines.len(), edit.read_only);
+    let (count, rows, read_only) = (edit.lines.len(), edit.rows(), edit.read_only);
     let blank = count == 1 && edit.lines[0].is_empty();
     let caret_row = (focused && !read_only && edit.span().is_none()).then_some(edit.caret.0);
     let area = edit.area.clone();
     let gutter = if look.numbers { GUTTER.max(14. + 7.3 * count.to_string().len() as f32) } else { 10. };
 
-    let rows = uniform_list(gpui::ElementId::Name(format!("code-{id}").into()), count, {
+    let rows = uniform_list(gpui::ElementId::Name(format!("code-{id}").into()), rows, {
         let get = get.clone();
         let placeholder = look.placeholder.clone();
-        cx.processor(move |this: &mut Workspace, range: std::ops::Range<usize>, window, _cx| {
+        cx.processor(move |this: &mut Workspace, range: std::ops::Range<usize>, window, cx| {
             let Some(edit) = get(this) else { return Vec::new() };
             let focused = edit.focus.is_focused(window);
             let columns = edit.columns();
+            let rows = edit.rows();
             range
-                .filter(|index| *index < edit.lines.len())
-                .map(|index| {
+                .filter(|at| *at < rows)
+                .map(|at| {
+                    let index = edit.line_of(at);
                     let row = edit.row(index, focused, columns);
+                    let folded = edit.folded(index).is_some();
+                    let mark = look.numbers && (folded || edit.opens(index));
+                    let get = get.clone();
                     let area = area.clone();
                     let hint = (blank && index == 0 && !placeholder.is_empty()).then(|| placeholder.clone());
                     div()
@@ -1014,11 +1266,27 @@ pub fn view(
                                 .items_center()
                                 .justify_end()
                                 .w(px(gutter))
-                                .pr(px(10.))
+                                .when(!look.numbers, |d| d.pr(px(10.)))
                                 .text_size(px(theme::TINY))
                                 .font_family(theme::MONO)
                                 .text_color(if caret_row == Some(index) { t.muted } else { t.placeholder.opacity(0.7) })
-                                .when(look.numbers, |d| d.child((index + 1).to_string())),
+                                .when(look.numbers, |d| {
+                                    d.child((index + 1).to_string()).child(
+                                        div().flex().flex_none().items_center().justify_center().w(px(MARK)).h_full().when(mark, |d| {
+                                            let (name, color) = if folded { ("chevron-right", t.text) } else { ("chevron-down", t.placeholder) };
+                                            d.cursor_pointer().child(ui::icon(name, 11., color)).on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                                    if let Some(edit) = get(this) {
+                                                        edit.toggle(index);
+                                                    }
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        }),
+                                    )
+                                }),
                         )
                         .child(
                             canvas(
@@ -1237,6 +1505,52 @@ mod tests {
         e.press("tab", "s");
         e.press("tab", "s");
         assert_eq!(e.0.text(), "a();\nb();\n\nc();");
+    }
+
+    #[gpui::test]
+    fn a_block_folds_is_stepped_over_and_follows_the_text(cx: &mut gpui::TestAppContext) {
+        let mut e = edit(cx, "{\n  \"a\": {\n    \"b\": [\n      1 // ]\n    ]\n  },\n  \"c\": \"}\"\n}");
+        assert!(e.0.opens(0) && e.0.opens(1) && e.0.opens(2) && !e.0.opens(3) && !e.0.opens(6));
+        e.0.toggle(2);
+        e.0.toggle(1);
+        assert_eq!(e.0.folded(1), Some(Fold { start: 1, last: 5, closed: true }));
+        assert_eq!((e.0.rows(), e.0.line_of(2), e.0.row_of(6), e.0.row_of(4)), (4, 6, 2, 1));
+        assert_eq!(e.0.row(1, false, 80).tail.as_deref(), Some(" … },"));
+        // The caret goes around the block, by lines and by characters.
+        e.press("down", "");
+        e.press("down", "");
+        assert_eq!(e.0.caret(), (6, 0));
+        e.press("left", "");
+        assert_eq!(e.0.caret(), (1, 8));
+        e.press("right", "");
+        assert_eq!(e.0.caret(), (6, 0));
+        // Text typed below leaves the fold; lines put in above move it.
+        e.type_in("x");
+        e.press("up", "c");
+        e.press("enter", "");
+        assert_eq!((e.0.folded(2).map(|fold| fold.last), e.0.rows()), (Some(6), 5));
+        e.press("backspace", "");
+        assert_eq!(e.0.folded(1).map(|fold| fold.last), Some(5));
+        // A fold opens by its line; the one inside it is as it was. The keys fold from inside.
+        e.0.toggle(1);
+        assert_eq!((e.0.rows(), e.0.folded(2).map(|fold| fold.last)), (6, Some(4)));
+        e.0.toggle(2);
+        e.0.move_to((3, 2), false);
+        e.press("[", "cw");
+        assert_eq!((e.0.folded(2).is_some(), e.0.caret()), (true, (2, 10)));
+        e.press("]", "cw");
+        assert_eq!(e.0.rows(), 8);
+        // A block whose bracket is deleted is a block no more.
+        e.0.toggle(1);
+        e.0.move_to((1, 8), false);
+        e.press("backspace", "");
+        assert_eq!((e.0.folded(1), e.0.rows()), (None, 8));
+        // `} else {` closes one block and opens the next: it stays in view.
+        let mut e = edit(cx, "if (a) {\n  b;\n} else {\n  c;\n}");
+        e.0.toggle(0);
+        assert_eq!((e.0.folded(0), e.0.rows()), (Some(Fold { start: 0, last: 1, closed: false }), 4));
+        e.0.toggle(2);
+        assert_eq!(e.0.rows(), 2);
     }
 
     #[gpui::test]
