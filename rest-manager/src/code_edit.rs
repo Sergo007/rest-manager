@@ -126,16 +126,22 @@ fn is_word(c: char) -> bool {
 /// The brackets of a line that have no pair in it: how many close a block of the lines above,
 /// and how many open one. As with the colours, a line is read by itself.
 fn balance(line: &str, syntax: Syntax) -> (usize, usize) {
+    let (closes, opens) = unmatched(line, syntax);
+    (closes.len(), opens.len())
+}
+
+/// The same brackets, by their places in the line.
+fn unmatched(line: &str, syntax: Syntax) -> (Vec<usize>, Vec<usize>) {
+    let (mut closes, mut opens) = (Vec::new(), Vec::new());
     if !matches!(syntax, Syntax::Json | Syntax::Js) {
-        return (0, 0);
+        return (closes, opens);
     }
-    let (mut closes, mut opens) = (0, 0);
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = line.chars().enumerate().peekable();
+    while let Some((at, c)) = chars.next() {
         match c {
-            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => break,
             '"' | '\'' | '`' if c == '"' || syntax == Syntax::Js => {
-                while let Some(inner) = chars.next() {
+                while let Some((_, inner)) = chars.next() {
                     if inner == '\\' {
                         chars.next();
                     } else if inner == c {
@@ -143,9 +149,9 @@ fn balance(line: &str, syntax: Syntax) -> (usize, usize) {
                     }
                 }
             }
-            '{' | '[' => opens += 1,
-            '}' | ']' if opens > 0 => opens -= 1,
-            '}' | ']' => closes += 1,
+            '{' | '[' => opens.push(at),
+            '}' | ']' if !opens.is_empty() => drop(opens.pop()),
+            '}' | ']' => closes.push(at),
             _ => {}
         }
     }
@@ -312,10 +318,55 @@ impl CodeEdit {
         line.min(self.lines.len() - 1)
     }
 
-    /// Opens every fold that hides the caret.
+    /// The fold that hides a line.
+    fn over(&self, line: usize) -> Option<Fold> {
+        self.outer().find(|fold| fold.start < line && line <= fold.last).copied()
+    }
+
+    /// What stands for a folded block after its first line: the line that closes it, when one does.
+    fn tail(&self, fold: Fold) -> String {
+        if fold.closed { format!(" … {}", self.lines[fold.last].trim_start()) } else { " …".to_string() }
+    }
+
+    /// A place in the last line of a folded block is a place in its tail, so that a selection
+    /// can end past the block, and before the comma after it: where in the tail, in characters.
+    fn tail_at(&self, fold: Fold, (row, col): Pos) -> Option<usize> {
+        if row != fold.last {
+            return None;
+        }
+        let line = &self.lines[row];
+        let indent = chars(line) - chars(line.trim_start());
+        if fold.closed { (col >= indent).then(|| 3 + col - indent) } else { (col == chars(line)).then_some(2) }
+    }
+
+    /// The place in the text of a place in a tail; `None` for the tail's start, the first line's end.
+    fn tail_pos(&self, fold: Fold, offset: usize) -> Option<Pos> {
+        let line = &self.lines[fold.last];
+        match fold.closed {
+            _ if offset < 2 => None,
+            true => Some((fold.last, (chars(line) - chars(line.trim_start()) + offset.saturating_sub(3)).min(chars(line)))),
+            false => Some((fold.last, chars(line))),
+        }
+    }
+
+    /// The first place of a fold's tail.
+    fn tail_start(&self, fold: Fold) -> Pos {
+        self.tail_pos(fold, 3).unwrap_or((fold.last, 0))
+    }
+
+    /// A folded block from its bracket to the bracket that closes it.
+    fn block(&self, fold: Fold) -> (Pos, Pos) {
+        let (_, opens) = unmatched(&self.lines[fold.start], self.syntax);
+        let (closes, _) = unmatched(&self.lines[fold.last], self.syntax);
+        let from = (fold.start, opens.first().copied().unwrap_or(0));
+        let close = closes.get(opens.len().min(closes.len()).saturating_sub(1)).filter(|_| fold.closed);
+        (from, close.map_or((fold.last, chars(&self.lines[fold.last])), |at| (fold.last, at + 1)))
+    }
+
+    /// Opens every fold that hides the caret; in a fold's tail it is not hidden.
     fn unhide(&mut self) {
         let line = self.caret.0;
-        if self.hidden(line) {
+        if self.over(line).is_some_and(|fold| self.tail_at(fold, self.caret).is_none()) {
             self.folds.retain(|fold| !(fold.start < line && line <= fold.last));
         }
     }
@@ -686,9 +737,24 @@ impl CodeEdit {
         let count = chars(&self.lines[row]);
         // Up, down, and over a line's end go by the lines in view: a folded block is stepped over.
         let (at, rows) = (self.row_of(row), self.rows());
+        // The fold whose tail the caret is in, and the one folded into the caret's line.
+        let (tail, here) = (self.over(row), self.folded(row).filter(|_| !self.hidden(row)));
+        let free = shift || self.span().is_none();
 
         // Moving
-        let to = match key {
+        let to = match (key, tail, here) {
+            ("left", Some(fold), _) if command => Some((fold.start, 0)),
+            ("home", Some(fold), _) => Some((fold.start, self.lines[fold.start].chars().take_while(|c| c.is_whitespace()).count())),
+            ("left", Some(fold), _) if !word && free && (col == 0 || self.tail_at(fold, (row, col - 1)).is_none()) => {
+                Some((fold.start, usize::MAX))
+            }
+            ("right", _, Some(fold)) if command => Some((fold.last, usize::MAX)),
+            ("end", _, Some(fold)) => Some((fold.last, usize::MAX)),
+            ("right", _, Some(fold)) if free && col >= count => Some(self.tail_start(fold)),
+            _ => None,
+        };
+        let mut vertical = false;
+        let to = to.or_else(|| match key {
             "left" if command => Some((row, 0)),
             "right" if command => Some((row, count)),
             "up" if command => Some((0, 0)),
@@ -699,7 +765,13 @@ impl CodeEdit {
                 let (from, to) = self.span().expect("a selection");
                 Some(if key == "left" { from } else { to })
             }
-            "left" if col == 0 => Some(if at > 0 { (self.line_of(at - 1), usize::MAX) } else { (0, 0) }),
+            // Onto the line above, after what is folded into it.
+            "left" if col == 0 => Some(if at > 0 {
+                let above = self.line_of(at - 1);
+                (self.folded(above).map_or(above, |fold| fold.last), usize::MAX)
+            } else {
+                (0, 0)
+            }),
             "left" => Some((row, col - 1)),
             "right" if col >= count => Some(if at + 1 < rows { (self.line_of(at + 1), 0) } else { (row, count) }),
             "right" => Some((row, col + 1)),
@@ -723,11 +795,21 @@ impl CodeEdit {
                     self.move_to(to, shift);
                     self.wanted = Some(wanted);
                 }
-                return Did::Moved;
+                vertical = true;
+                None
             }
             _ => None,
-        };
-        if let Some(to) = to {
+        });
+        if vertical {
+            return Did::Moved;
+        }
+        if let Some(mut to) = to {
+            // In a tail, a step back that would go into the hidden lines goes before the tail.
+            if let Some(fold) = tail.filter(|fold| fold.start < to.0 && to.0 <= fold.last)
+                && self.tail_at(fold, self.clamp(to)).is_none()
+            {
+                to = (fold.start, usize::MAX);
+            }
             self.move_to(to, shift);
             self.wanted = None;
             return Did::Moved;
@@ -857,7 +939,10 @@ impl CodeEdit {
 
     /// Scrolls so that the caret is in view.
     fn reveal(&mut self) {
-        let (row, col) = self.caret;
+        let (row, mut col) = self.caret;
+        if let Some(fold) = self.over(row) {
+            col = chars(&self.lines[fold.start]) + self.tail_at(fold, self.caret).unwrap_or(0);
+        }
         self.list.scroll_to_item(self.row_of(row), ScrollStrategy::Top);
         let columns = self.columns();
         if col < self.scroll {
@@ -873,7 +958,12 @@ impl CodeEdit {
         let top = handle.bounds().origin.y + handle.offset().y;
         let row = (f32::from(position.y - top) / LINE).floor().max(0.) as usize;
         let row = self.line_of(row.min(self.rows() - 1));
-        let shown: String = self.lines[row].chars().skip(self.scroll).take(self.columns() + 2).map(display).collect();
+        let mut shown: String = self.lines[row].chars().skip(self.scroll).take(self.columns() + 2).map(display).collect();
+        let text = shown.len();
+        let fold = self.folded(row).filter(|_| self.scroll + self.columns() + 2 >= chars(&self.lines[row]));
+        if let Some(fold) = fold {
+            shown.extend(self.tail(fold).chars().map(display));
+        }
         let run = TextRun {
             len: shown.len(),
             font: font(),
@@ -884,6 +974,9 @@ impl CodeEdit {
         };
         let shaped = window.text_system().shape_line(shown.clone().into(), px(SIZE), &[run], None);
         let index = shaped.closest_index_for_x(position.x - self.area.get().left).min(shown.len());
+        if let Some(fold) = fold.filter(|_| index > text) {
+            return self.tail_pos(fold, shown[text..index].chars().count()).unwrap_or((row, chars(&self.lines[row])));
+        }
         (row, self.scroll + shown[..index].chars().count())
     }
 
@@ -894,10 +987,15 @@ impl CodeEdit {
                 self.move_to(at, event.modifiers.shift);
                 self.dragging = true;
             }
-            2 => self.select_word(at),
+            // On a folded block (its bracket, its tail): the block, as it would be copied.
+            2 => match self.over(at.0).or(self.folded(at.0).filter(|_| at.1 >= chars(&self.lines[at.0]))) {
+                Some(fold) => (self.anchor, self.caret) = self.block(fold),
+                None => self.select_word(at),
+            },
             _ => {
-                self.anchor = (at.0, 0);
                 // The line, with what is folded into it.
+                let at = (self.line_of(self.row_of(at.0)), 0);
+                self.anchor = at;
                 let next = self.row_of(at.0) + 1;
                 self.caret = if next < self.rows() { (self.line_of(next), 0) } else { self.end() };
             }
@@ -1148,16 +1246,26 @@ impl CodeEdit {
         let all = paints(&line, self.syntax);
         let from = self.scroll.min(line.len());
         let to = (self.scroll + columns + 2).min(line.len());
-        let selected = self.span().filter(|(lo, hi)| lo.0 <= index && index <= hi.0).map(|(lo, hi)| {
-            let start = if index == lo.0 { lo.1 } else { 0 };
-            let end = if index == hi.0 { hi.1 } else { line.len() };
-            (start.clamp(from, to) - from, end.clamp(from, to) - from, index < hi.0)
+        let fold = self.folded(index).filter(|_| to == line.len());
+        let tail = fold.map(|fold| self.tail(fold).chars().map(display).collect::<String>());
+        let width = to - from + tail.as_deref().map_or(0, chars);
+        // Where a place is on this row: in the line, or in the tail of what is folded into it.
+        let place = |pos: Pos| match pos.0 == index {
+            true => Some(pos.1.clamp(from, to) - from),
+            false => fold.and_then(|fold| self.tail_at(fold, pos)).map(|offset| to - from + offset),
+        };
+        // The last of the lines this row stands for.
+        let last = self.folded(index).map_or(index, |fold| fold.last);
+        let selected = self.span().filter(|(lo, hi)| lo.0 <= last && index <= hi.0).and_then(|(lo, hi)| {
+            let start = if lo.0 < index { 0 } else { place(lo)? };
+            let end = if hi.0 > last { width } else { place(hi)? };
+            Some((start, end, hi.0 > last))
         });
-        let caret = (focused && self.caret.0 == index && self.caret.1 >= from && self.caret.1 <= to).then(|| self.caret.1 - from);
-        let tail = self.folded(index).filter(|_| to == line.len()).map(|fold| match fold.closed {
-            true => format!(" … {}", self.lines[fold.last].trim().chars().take(40).map(display).collect::<String>()),
-            false => " …".to_string(),
-        });
+        let caret = match self.caret.0 == index {
+            _ if !focused => None,
+            true => (self.caret.1 >= from && self.caret.1 <= to).then(|| self.caret.1 - from),
+            false => place(self.caret),
+        };
         Row { shown: line[from..to].iter().copied().map(display).collect(), paints: all[from..to].to_vec(), selected, caret, tail }
     }
 }
@@ -1194,8 +1302,8 @@ fn paint_row(row: Row, t: Theme, placeholder: Option<SharedString>, bounds: Boun
         }
         last = Some(*paint);
     }
-    let shaped = window.text_system().shape_line(text, px(SIZE), &runs, None);
-    let x = |column: usize| shaped.x_for_index(byte(&row.shown, column));
+    let shaped = window.text_system().shape_line(text.clone(), px(SIZE), &runs, None);
+    let x = |column: usize| shaped.x_for_index(byte(&text, column));
     let top = bounds.origin.y;
     if let Some((from, to, on)) = row.selected {
         let end = x(to) + if on { px(ADVANCE) } else { px(0.) };
@@ -1232,7 +1340,7 @@ pub fn view(
     let (handle, list, bar) = (edit.focus.clone(), edit.list.clone(), edit.bar.clone());
     let (count, rows, read_only) = (edit.lines.len(), edit.rows(), edit.read_only);
     let blank = count == 1 && edit.lines[0].is_empty();
-    let caret_row = (focused && !read_only && edit.span().is_none()).then_some(edit.caret.0);
+    let caret_row = (focused && !read_only && edit.span().is_none()).then(|| edit.line_of(edit.row_of(edit.caret.0)));
     let area = edit.area.clone();
     let gutter = if look.numbers { GUTTER.max(14. + 7.3 * count.to_string().len() as f32) } else { 10. };
 
@@ -1521,9 +1629,35 @@ mod tests {
         e.press("down", "");
         assert_eq!(e.0.caret(), (6, 0));
         e.press("left", "");
-        assert_eq!(e.0.caret(), (1, 8));
+        assert_eq!(e.0.caret(), (5, 4));
         e.press("right", "");
         assert_eq!(e.0.caret(), (6, 0));
+        // The tail is the block's last line: a selection ends in it, and the block is copied whole.
+        for _ in 0..4 {
+            e.press("left", "");
+        }
+        assert_eq!(e.0.caret(), (1, 8));
+        e.press("left", "");
+        e.press("end", "s");
+        assert_eq!(e.0.caret(), (5, 4));
+        assert_eq!(e.press("c", "c").as_deref(), Some("{\n    \"b\": [\n      1 // ]\n    ]\n  },"));
+        // (No window: the text is taken to be 8 characters wide, and has scrolled sideways.)
+        e.0.scroll = 0;
+        assert_eq!(e.0.row(1, true, 80).selected, Some((7, 13, false)));
+        assert_eq!(e.0.row(1, true, 80).caret, Some(13));
+        e.press("left", "s");
+        e.press("left", "s");
+        e.0.scroll = 0;
+        assert_eq!((e.0.caret(), e.0.row(1, true, 80).selected), ((5, 2), Some((7, 11, false))));
+        e.press("left", "s");
+        assert_eq!((e.0.caret(), e.0.rows()), ((1, 8), 4));
+        e.press("right", "");
+        e.press("right", "");
+        assert_eq!((e.0.caret(), e.0.rows()), ((5, 2), 4));
+        e.press("home", "");
+        assert_eq!(e.0.caret(), (1, 2));
+        assert_eq!(e.0.block(e.0.folded(1).unwrap()), ((1, 7), (5, 3)));
+        e.0.move_to((6, 0), false);
         // Text typed below leaves the fold; lines put in above move it.
         e.type_in("x");
         e.press("up", "c");
