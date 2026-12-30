@@ -9,9 +9,9 @@ members = [
     # Brings collections and environments over from other programs: Postman's account today.
     "crates/migrate",
     # The desktop app (GPUI Fast).
-    "rest-manager",
+    "app",
 ]
-default-members = ["rest-manager"]
+default-members = ["app"]
 resolver = "2"
 
 [workspace.package]
@@ -32,8 +32,22 @@ migrate = { path = "crates/migrate" }
 gpui = { package = "gpui-fast", version = "=0.1.22" }
 gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22" }
 
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync", "time", "fs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "multipart", "cookies", "http2", "system-proxy"] }
+tokio = { version = "1.54", default-features = false, features = [
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "fs",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "gzip",
+    "brotli",
+    "deflate",
+    "multipart",
+    "cookies",
+    "http2",
+    "system-proxy",
+] }
 # The scripts' JavaScript: an engine in Rust, no node and no web view.
 boa_engine = "0.22"
 serde = { version = "1", features = ["derive"] }
