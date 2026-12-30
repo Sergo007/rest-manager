@@ -13,6 +13,13 @@
   <a href="docs/shortcuts.md"><b>Shortcuts</b></a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshot-dark.png">
+    <img src="docs/media/screenshot-light.png" alt="The REST Manager window: collections in the sidebar, a GET request with variables in its address and its query parameters, and the JSON response below with status 200 OK and two passed tests" width="100%">
+  </picture>
+</p>
+
 <h2 align="center">What you get</h2>
 
 - **Your Postman collections, as they are:** collections, environments and globals are kept as the JSON files Postman exports. Import them, or [migrate a whole Postman account](docs/postman.md#migrate-a-whole-account) with an API key. A collection that went through REST Manager still opens in Postman.
