@@ -20,6 +20,12 @@
   </picture>
 </p>
 
+<h2 align="center">Why we built it</h2>
+
+Postman, Requestly and most clients like them are built on Electron: each one runs a whole browser to draw its window. With many requests in a workspace they start to freeze, most of all on a machine with 8 GB of memory.
+
+REST Manager is written in Rust on [GPUI](https://www.gpui.rs), the same UI framework the [Zed](https://zed.dev) editor is built on. It draws its window on the GPU with no browser inside, so it answers at once: nothing freezes and there is nothing to wait for. On our machine, with 63 collections and 4,832 requests open, it takes about 250 MB of memory where Postman takes about 1.3 GB.
+
 <h2 align="center">What you get</h2>
 
 - **Your Postman collections, as they are:** collections, environments and globals are kept as the JSON files Postman exports. Import them, or [migrate a whole Postman account](docs/postman.md#migrate-a-whole-account) with an API key. A collection that went through REST Manager still opens in Postman.
