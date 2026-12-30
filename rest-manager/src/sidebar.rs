@@ -388,6 +388,60 @@ impl Workspace {
         self.changed(coll, cx);
     }
 
+    /// Puts on the clipboard where a row lives on disk and what it calls, worded so that it can be
+    /// pasted into a chat with an AI as it is.
+    fn copy_for_ai(&mut self, coll: u64, uid: u64, cx: &mut Context<Self>) {
+        /// The indexes that lead to the item, as a JSON pointer into the collection's file.
+        fn pointer(items: &[Item], uid: u64) -> Option<String> {
+            items.iter().enumerate().find_map(|(index, item)| {
+                if item.uid == uid {
+                    Some(format!("/item/{index}"))
+                } else {
+                    let rest = pointer(item.item.as_deref()?, uid)?;
+                    Some(format!("/item/{index}{rest}"))
+                }
+            })
+        }
+        let Some(c) = self.coll(coll) else { return };
+        let file = c.path.display();
+        let name = &c.data.info.name;
+        let text = match c.data.find(uid) {
+            None => format!(
+                "REST Manager collection: a set of saved HTTP API requests, stored as a Postman Collection v2.1 JSON file.\n\
+                 File: {file}\n\
+                 Collection: {name}\n\
+                 Requests: {}\n",
+                c.data.requests().len()
+            ),
+            Some(item) => {
+                let mut trail: Vec<&str> = c.data.ancestors(uid).unwrap_or_default().iter().map(|folder| folder.name.as_str()).collect();
+                trail.push(&item.name);
+                let trail = trail.join(" / ");
+                let at = pointer(&c.data.item, uid).unwrap_or_default();
+                match &item.request {
+                    Some(request) => format!(
+                        "REST Manager request: a saved HTTP API request, stored inside a Postman Collection v2.1 JSON file. \
+                         The file holds its headers, body, authorization and scripts; {{{{name}}}} is a variable.\n\
+                         File: {file}\n\
+                         Collection: {name}\n\
+                         Request: {trail}\n\
+                         JSON pointer in the file: {at}\n\
+                         API: {} {}\n",
+                        request.method, request.url.raw
+                    ),
+                    None => format!(
+                        "REST Manager folder: a group of saved HTTP API requests, stored inside a Postman Collection v2.1 JSON file.\n\
+                         File: {file}\n\
+                         Collection: {name}\n\
+                         Folder: {trail}\n\
+                         JSON pointer in the file: {at}\n"
+                    ),
+                }
+            }
+        };
+        self.copy(text, cx);
+    }
+
     fn delete(&mut self, coll: u64, uid: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.coll(coll) else { return };
         let (name, inside) = match c.data.find(uid) {
@@ -459,6 +513,7 @@ impl Workspace {
                 Opt::new("rename", "Rename"),
                 Opt::new("export", "Export as a Postman collection…"),
                 Opt::new("reveal", "Show the file"),
+                Opt::new("copy-for-ai", "Copy path for AI"),
                 Opt::new("delete", "Delete"),
             ],
             Kind::Folder => vec![
@@ -467,12 +522,14 @@ impl Workspace {
                 Opt::new("settings", "Authorization, scripts"),
                 Opt::new("rename", "Rename"),
                 Opt::new("duplicate", "Duplicate"),
+                Opt::new("copy-for-ai", "Copy path for AI"),
                 Opt::new("delete", "Delete"),
             ],
             Kind::Request => vec![
                 Opt::new("open", "Open"),
                 Opt::new("rename", "Rename"),
                 Opt::new("duplicate", "Duplicate"),
+                Opt::new("copy-for-ai", "Copy path for AI"),
                 Opt::new("delete", "Delete"),
             ],
         };
@@ -489,6 +546,7 @@ impl Workspace {
                 "open" => this.open_request(coll, uid, window, cx),
                 "rename" => this.rename(coll, uid, window, cx),
                 "duplicate" => this.duplicate(coll, uid, cx),
+                "copy-for-ai" => this.copy_for_ai(coll, uid, cx),
                 "delete" => this.delete(coll, uid, window, cx),
                 "export" => {
                     if let Some(c) = this.coll(coll) {
