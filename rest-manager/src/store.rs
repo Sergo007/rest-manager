@@ -10,12 +10,16 @@
 //! ```
 //!
 //! The collections and environments are Postman's own files: they can be opened there, kept in
-//! git, or edited by hand while the app is closed.
+//! git, or edited by hand, or by another program, while the app is open too: [`changed`] tells
+//! which files are not as the app last read or wrote them, and those are read again.
 
 use crate::theme::Appearance;
 use postman_collection::{Collection, Environment, Request};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 const COLLECTION: &str = ".postman_collection.json";
 const ENVIRONMENT: &str = ".postman_environment.json";
@@ -60,7 +64,88 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
     }
     let beside = path.with_extension("json.part");
     std::fs::write(&beside, text).map_err(told)?;
-    std::fs::rename(&beside, path).map_err(told)
+    std::fs::rename(&beside, path).map_err(told)?;
+    // What the app wrote itself is not a change made elsewhere.
+    see(path);
+    Ok(())
+}
+
+/// What tells a file from what it was: when it was last written, and its size.
+type Stamp = (SystemTime, u64);
+
+/// The files as the app last read or wrote them.
+static SEEN: Mutex<Option<HashMap<PathBuf, Stamp>>> = Mutex::new(None);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn seen<R>(f: impl FnOnce(&mut HashMap<PathBuf, Stamp>) -> R) -> R {
+    f(SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+/// Notes a file as it is now. Before it is read: what is written to it meanwhile is seen later.
+fn see(path: &Path) {
+    let now = stamp(path);
+    seen(|known| match now {
+        Some(now) => known.insert(path.to_path_buf(), now),
+        None => known.remove(path),
+    });
+}
+
+/// The files that are not as the app last read or wrote them.
+#[derive(Debug, Default, PartialEq)]
+pub struct Changed {
+    /// Collections' files that are new or were written to.
+    pub collections: Vec<PathBuf>,
+    pub environments: Vec<PathBuf>,
+    pub globals: bool,
+    /// Files of collections and environments that are no longer there.
+    pub gone: Vec<PathBuf>,
+}
+
+impl Changed {
+    pub fn is_empty(&self) -> bool {
+        self.collections.is_empty() && self.environments.is_empty() && !self.globals && self.gone.is_empty()
+    }
+}
+
+/// A file that is being written is left for the next look: it is read when it is whole.
+const SETTLED: Duration = Duration::from_millis(300);
+
+/// Looks at the folder: only at the files' dates and sizes, so it is cheap enough to do every
+/// second. With `all`, every file there is counts as changed: the person asked to read them again.
+pub fn changed(all: bool) -> Changed {
+    changed_in(&home(), all)
+}
+
+fn changed_in(home: &Path, all: bool) -> Changed {
+    let (collections, environments, globals) = (home.join("collections"), home.join("environments"), home.join("globals.postman_globals.json"));
+    let differs = |path: &PathBuf| {
+        let Some(now) = stamp(path) else { return false };
+        // A date ahead of the clock is not waited for.
+        let settled = now.0.elapsed().map_or(true, |age| age >= SETTLED);
+        all || (settled && seen(|known| known.get(path) != Some(&now)))
+    };
+    let mut out = Changed {
+        collections: files(&collections, ".json").into_iter().filter(differs).collect(),
+        environments: files(&environments, ".json").into_iter().filter(differs).collect(),
+        globals: differs(&globals),
+        gone: Vec::new(),
+    };
+    seen(|known| {
+        known.retain(|path, _| {
+            let kept = path.parent().is_some_and(|folder| folder == collections || folder == environments);
+            if kept && !path.exists() {
+                out.gone.push(path.clone());
+                return false;
+            }
+            true
+        });
+    });
+    out.gone.sort();
+    out
 }
 
 fn files(dir: &Path, suffix: &str) -> Vec<PathBuf> {
@@ -87,14 +172,32 @@ pub fn globals_path() -> PathBuf {
     home().join("globals.postman_globals.json")
 }
 
+/// Reads a collection's file, and notes it as read: one that cannot be read is not tried again
+/// until it is written to.
+pub fn collection(path: &Path) -> Result<Collection, String> {
+    see(path);
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| Collection::from_json(&text).map_err(|e| e.to_string()))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn environment(path: &Path) -> Result<Environment, String> {
+    see(path);
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| Environment::from_json(&text).map_err(|e| e.to_string()))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// The collections on disk, by name, and what could not be read of them.
 pub fn collections() -> (Vec<(PathBuf, Collection)>, Vec<String>) {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     for path in files(&home().join("collections"), ".json") {
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| Collection::from_json(&text).map_err(|e| e.to_string())) {
+        match collection(&path) {
             Ok(collection) => out.push((path, collection)),
-            Err(error) => failed.push(format!("{}: {error}", path.display())),
+            Err(error) => failed.push(error),
         }
     }
     out.sort_by_key(|(_, collection)| collection.info.name.to_lowercase());
@@ -105,9 +208,9 @@ pub fn environments() -> (Vec<(PathBuf, Environment)>, Vec<String>) {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     for path in files(&home().join("environments"), ".json") {
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| Environment::from_json(&text).map_err(|e| e.to_string())) {
+        match environment(&path) {
             Ok(environment) => out.push((path, environment)),
-            Err(error) => failed.push(format!("{}: {error}", path.display())),
+            Err(error) => failed.push(error),
         }
     }
     out.sort_by_key(|(_, environment)| environment.name.to_lowercase());
@@ -115,6 +218,7 @@ pub fn environments() -> (Vec<(PathBuf, Environment)>, Vec<String>) {
 }
 
 pub fn globals() -> Environment {
+    see(&globals_path());
     std::fs::read_to_string(globals_path())
         .ok()
         .and_then(|text| Environment::from_json(&text).ok())
@@ -282,5 +386,34 @@ mod tests {
         assert_eq!(second.file_name().unwrap().to_str().unwrap(), "A 2.postman_collection.json");
         assert_eq!(files(&dir, ".json"), vec![first]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_written_elsewhere_are_told_from_the_app_s_own() {
+        let home = std::env::temp_dir().join(format!("rest-manager-test-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = home.join("collections").join(format!("A{COLLECTION}"));
+        // The app's own write is no change.
+        write(&file, r#"{"info":{"name":"A","schema":""},"item":[]}"#).unwrap();
+        assert!(changed_in(&home, false).is_empty());
+        // Another program's is, once the file is settled; and it is one until the file is read.
+        std::fs::write(&file, r#"{"info":{"name":"A more","schema":""},"item":[]}"#).unwrap();
+        assert!(changed_in(&home, false).is_empty());
+        std::thread::sleep(SETTLED + Duration::from_millis(50));
+        assert_eq!(changed_in(&home, false).collections, vec![file.clone()]);
+        assert_eq!(collection(&file).unwrap().info.name, "A more");
+        assert!(changed_in(&home, false).is_empty());
+        // Asked for all, every file is read again.
+        assert_eq!(changed_in(&home, true).collections, vec![file.clone()]);
+        // A new file, and one that is gone.
+        let other = home.join("environments").join(format!("E{ENVIRONMENT}"));
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, r#"{"name":"E","values":[]}"#).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::thread::sleep(SETTLED + Duration::from_millis(50));
+        let found = changed_in(&home, false);
+        assert_eq!((found.environments, found.gone), (vec![other], vec![file]));
+        assert!(changed_in(&home, false).gone.is_empty());
+        let _ = std::fs::remove_dir_all(home);
     }
 }

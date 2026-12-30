@@ -25,6 +25,12 @@ globals.postman_globals.json
 settings.json  history.json  cookies.json
 ```
 
+The files may be changed while the app is open, by an editor, by git, or by an AI assistant asked to fill a request
+in: the app looks at them every second (and when its window comes to the front) and reads again those that are not
+as it left them. A tab nobody edited shows what the file has now; one with changes keeps them and says the file
+differs. ⌘R, the ⟳ beside the tree's filter or ⌘K → "Reload the collections and environments from disk" reads every
+file again.
+
 What a file holds and the app does not show (saved examples, `protocolProfileBehavior`, ids) is written back as it
 was: a collection that went through here still opens in Postman. `cargo run -p postman-collection --example
 roundtrip file.json` checks that for a file.
@@ -85,6 +91,7 @@ roundtrip file.json` checks that for a file.
 | ⌘L | Edit the address |
 | ⌘B / ⌘J | Sidebar, console |
 | ⌘O | Import |
+| ⌘R | Reload the collections and environments from disk |
 | ⌘/ , Tab, ⇧Tab | In an editor: comment lines, indent, outdent |
 | ⌥⌘[ / ⌥⌘] | In an editor: fold the block the caret is in, unfold it (or the arrow beside the line's number) |
 
@@ -110,6 +117,7 @@ rest-manager/           the desktop app
     app.rs        state, title bar, tabs, console, palette, status bar
     sidebar.rs    the tree, environments, history; import and export
     migration.rs  migrating an account from inside the app
+    reload.rs     reading again the files another program changed
     tab.rs        a tab: what is edited, saving it, sending it
     request.rs    a tab's page; response.rs what came back
     code_edit.rs  the editor of many lines (bodies, scripts, responses)

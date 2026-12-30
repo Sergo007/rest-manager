@@ -14,6 +14,7 @@ mod curl;
 mod json;
 mod line_edit;
 mod migration;
+mod reload;
 mod request;
 mod response;
 mod scrollbar;
@@ -36,6 +37,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("New Request", app::NewTab),
                 MenuItem::action("Import Postman Files…", app::Import),
                 MenuItem::action("Migrate from a Postman Account…", app::MigratePostman),
+                MenuItem::action("Reload from Disk", app::Reload),
                 MenuItem::separator(),
                 MenuItem::action("Save", app::SaveTab),
                 MenuItem::action("Close Tab", app::CloseTab),

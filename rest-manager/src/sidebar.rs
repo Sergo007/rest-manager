@@ -733,7 +733,7 @@ fn collections(this: &mut Workspace, width: f32, window: &mut Window, cx: &mut C
         "tree-filter",
         "Filter by name or address",
         Input {
-            width: Some(width - 20. - 54.),
+            width: Some(width - 20. - 80.),
             icon: Some("search"),
             on_edit: Some(run(|this, _, _| this.tree_stale = true)),
             ..Default::default()
@@ -749,6 +749,10 @@ fn collections(this: &mut Workspace, width: f32, window: &mut Window, cx: &mut C
         .px(px(10.))
         .py(px(8.))
         .child(filter)
+        .child(
+            ui::icon_button("reload", "refresh", "Reload from disk: what another program wrote to the files", Tone::Neutral, &t)
+                .on_click(cx.listener(|this, _, window, cx| this.reload(true, window, cx))),
+        )
         .child(
             ui::icon_button("import", "upload", "Import files, or migrate a whole Postman account", Tone::Neutral, &t)
                 .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| this.import_menu(event.position(), window, cx))),

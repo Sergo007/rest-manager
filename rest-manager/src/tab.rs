@@ -521,9 +521,14 @@ impl Workspace {
             Some(kind) if kind.is_empty() => "noauth".into(),
             Some(kind) => kind,
         };
-        let Some(auth) = auth else { return };
-        tab.auth_in = if auth.param("in") == "query" { "query".into() } else { "header".into() };
         let prefix = tab.key("auth:");
+        let Some(auth) = auth else {
+            // A tab that is filled again keeps nothing of the authorization it showed.
+            tab.auth_in = "header".into();
+            self.drop_fields(&prefix);
+            return;
+        };
+        tab.auth_in = if auth.param("in") == "query" { "query".into() } else { "header".into() };
         for name in ["token", "username", "password", "key", "value"] {
             self.set_text(&format!("{prefix}{name}"), &auth.param(name), cx);
         }
@@ -791,17 +796,12 @@ impl Workspace {
         if self.show_open(target, window, cx) {
             return;
         }
-        let Some(found) = self.coll(coll).and_then(|c| c.data.find(item)) else { return };
-        let (name, request, events) = (found.name.clone(), found.request.clone().unwrap_or_default(), found.event.clone());
-        let examples: Vec<String> =
-            found.response.iter().flatten().map(|example| example.name.clone().unwrap_or_else(|| "Example".into())).collect();
+        if self.coll(coll).and_then(|c| c.data.find(item)).is_none() {
+            return;
+        }
         let tab = self.blank_tab(target, cx);
-        let id = tab.id;
         let index = self.push_tab(tab, window, cx);
-        self.set_text(&format!("t{id}:name"), &name, cx);
-        self.fill_request(index, &request, cx);
-        self.fill_scripts(index, events.as_ref());
-        self.tabs[index].examples = examples;
+        self.refill_tab(index, cx);
         self.recall_view(index);
         self.save_tabs();
     }
@@ -824,32 +824,84 @@ impl Workspace {
         if self.show_open(target, window, cx) {
             return;
         }
-        let Some(c) = self.coll(coll) else { return };
-        let (name, description, auth, events, variables, certificate) = match c.data.find(item) {
-            Some(folder) => {
-                (folder.name.clone(), folder.description.clone(), folder.auth.clone(), folder.event.clone(), Vec::new(), Certificate::of(&folder.extra))
-            }
-            None if item == 0 => (
-                c.data.info.name.clone(),
-                c.data.info.description.clone(),
-                c.data.auth.clone(),
-                c.data.event.clone(),
-                c.data.variable.clone().unwrap_or_default(),
-                Certificate::of(&c.data.extra),
-            ),
-            None => return,
-        };
+        if !self.coll(coll).is_some_and(|c| item == 0 || c.data.find(item).is_some()) {
+            return;
+        }
         let tab = self.blank_tab(target, cx);
-        let id = tab.id;
         let index = self.push_tab(tab, window, cx);
-        self.set_text(&format!("t{id}:name"), &name, cx);
-        self.tabs[index].description.set(&postman_collection::description_text(description.as_ref()));
-        self.fill_auth(index, auth.as_ref(), cx);
-        self.fill_cert(index, certificate, cx);
-        self.fill_scripts(index, events.as_ref());
-        self.tabs[index].variables = self.rows_from(id, &variables, true, cx);
+        self.refill_tab(index, cx);
         self.recall_view(index);
         self.save_tabs();
+    }
+
+    /// Shows in a tab what its collection or environment holds: when it is opened, and again
+    /// when the file was changed by another program. What was typed in it is gone, and so is
+    /// what it had for undoing. False when what it shows is no longer there.
+    pub fn refill_tab(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let (id, target) = (self.tabs[index].id, self.tabs[index].target);
+        match target {
+            Target::Request { coll, item } => {
+                let Some(found) = self.coll(coll).and_then(|c| c.data.find(item)) else { return false };
+                let (name, request, events) = (found.name.clone(), found.request.clone().unwrap_or_default(), found.event.clone());
+                let examples: Vec<String> =
+                    found.response.iter().flatten().map(|example| example.name.clone().unwrap_or_else(|| "Example".into())).collect();
+                self.set_text(&format!("t{id}:name"), &name, cx);
+                self.fill_request(index, &request, cx);
+                self.fill_scripts(index, events.as_ref());
+                let tab = &mut self.tabs[index];
+                // A saved answer that is shown may be another one now, or none.
+                if tab.example.is_some() && tab.examples != examples {
+                    tab.example = None;
+                }
+                tab.examples = examples;
+            }
+            Target::Folder { coll, .. } | Target::Collection { coll } => {
+                let Some(c) = self.coll(coll) else { return false };
+                let (name, description, auth, events, variables, certificate) = match target {
+                    Target::Folder { item, .. } => match c.data.find(item) {
+                        Some(folder) => (
+                            folder.name.clone(),
+                            folder.description.clone(),
+                            folder.auth.clone(),
+                            folder.event.clone(),
+                            Vec::new(),
+                            Certificate::of(&folder.extra),
+                        ),
+                        None => return false,
+                    },
+                    _ => (
+                        c.data.info.name.clone(),
+                        c.data.info.description.clone(),
+                        c.data.auth.clone(),
+                        c.data.event.clone(),
+                        c.data.variable.clone().unwrap_or_default(),
+                        Certificate::of(&c.data.extra),
+                    ),
+                };
+                self.set_text(&format!("t{id}:name"), &name, cx);
+                self.tabs[index].description.set(&postman_collection::description_text(description.as_ref()));
+                self.fill_auth(index, auth.as_ref(), cx);
+                self.fill_cert(index, certificate, cx);
+                self.fill_scripts(index, events.as_ref());
+                self.drop_fields(&format!("t{id}:r"));
+                self.tabs[index].variables = self.rows_from(id, &variables, true, cx);
+            }
+            Target::Environment { .. } | Target::Globals => {
+                let data = match target {
+                    Target::Environment { env } => match self.environments.iter().find(|e| e.id == env) {
+                        Some(found) => found.data.clone(),
+                        None => return false,
+                    },
+                    _ => self.globals.clone(),
+                };
+                self.set_text(&format!("t{id}:name"), &data.name, cx);
+                self.drop_fields(&format!("t{id}:r"));
+                self.tabs[index].variables = self.rows_from(id, data.values.as_deref().unwrap_or_default(), true, cx);
+            }
+            Target::Scratch | Target::Certificates => return true,
+        }
+        self.tabs[index].dirty = false;
+        true
     }
 
     /// An environment's variables; `None` for the globals.
@@ -858,18 +910,12 @@ impl Workspace {
         if self.show_open(target, window, cx) {
             return;
         }
-        let data = match env {
-            Some(env) => match self.environments.iter().find(|e| e.id == env) {
-                Some(found) => found.data.clone(),
-                None => return,
-            },
-            None => self.globals.clone(),
-        };
+        if env.is_some_and(|env| !self.environments.iter().any(|e| e.id == env)) {
+            return;
+        }
         let tab = self.blank_tab(target, cx);
-        let id = tab.id;
         let index = self.push_tab(tab, window, cx);
-        self.set_text(&format!("t{id}:name"), &data.name, cx);
-        self.tabs[index].variables = self.rows_from(id, data.values.as_deref().unwrap_or_default(), true, cx);
+        self.refill_tab(index, cx);
     }
 
     /// The client certificates by host: the app's own, in its settings.

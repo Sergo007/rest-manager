@@ -23,7 +23,7 @@ use std::time::Duration;
 
 actions!(
     rest_manager,
-    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, CloseAllTabs, ToggleConsole, FocusUrl, Import, MigratePostman, SearchTabs]
+    [Quit, NewTab, CloseTab, NextTab, PreviousTab, SendRequest, SaveTab, CommandPalette, ToggleSidebar, CloseAllTabs, ToggleConsole, FocusUrl, Import, MigratePostman, SearchTabs, Reload]
 );
 
 /// Something a click does.
@@ -152,6 +152,8 @@ pub struct Workspace {
     pub cookie_dialog: Option<crate::cookies::Dialog>,
     /// The jar's revision that `cookies.json` holds.
     pub cookies_saved: u64,
+    /// The ticks of the clock so far: the files are looked at every fifth.
+    ticks: u64,
     pub toasts: Vec<Toast>,
     pub next_id: u64,
     _subscriptions: Vec<Subscription>,
@@ -201,12 +203,18 @@ impl Workspace {
         let theme = Theme::of(settings.appearance, window.appearance());
         cx.set_global(Look(theme));
         let appearance = cx.observe_window_appearance(window, |this, window, cx| this.apply_theme(window, cx));
-        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+        // Coming back from the program that wrote to the files, they are read at once.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reload(false, window, cx);
+            }
+            cx.notify();
+        });
         // The clock of what moves by itself: the console of a request that is out, its timer.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
                     break;
                 }
             }
@@ -249,6 +257,7 @@ impl Workspace {
             migration: None,
             cookie_dialog: None,
             cookies_saved: 0,
+            ticks: 0,
             toasts: Vec::new(),
             next_id: 0,
             settings,
@@ -344,9 +353,14 @@ impl Workspace {
     }
 
     /// Five times a second: what a request that is out told the console, and its timer.
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // What a server or a script did to the cookies goes to their file.
         self.save_cookies();
+        // Every second: what another program wrote to the collections and environments is shown.
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(5) {
+            self.reload(false, window, cx);
+        }
         if self.tabs.iter().any(|tab| tab.sending.is_some()) {
             self.drain_logs();
             cx.notify();
@@ -945,6 +959,7 @@ impl Workspace {
         add("New environment", "Files", "globe", run(|this, window, cx| this.ask_new_environment(window, cx)));
         add("Edit the global variables", "Files", "globe", run(|this, window, cx| this.open_environment(None, window, cx)));
         add("Client certificates by host…", "Sending", "lock", run(|this, window, cx| this.open_certificates(window, cx)));
+        add("Reload the collections and environments from disk", "Files", "refresh", run(|this, window, cx| this.reload(true, window, cx)));
         add("Open the folder the collections are kept in", "Files", "folder-open", run(|_, _, cx| cx.open_with_system(&store::home())));
         add("Console: show or hide", "View", "terminal", run(|this, _, cx| this.toggle_console(cx)));
         add("Console: clear", "View", "trash", run(|this, _, cx| {
@@ -1735,6 +1750,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleConsole, _, cx| this.toggle_console(cx)))
             .on_action(cx.listener(|this, _: &Import, _, cx| this.import_dialog(cx)))
+            .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(true, window, cx)))
             .on_action(cx.listener(|this, _: &MigratePostman, window, cx| this.ask_postman_key(window, cx)))
             .on_action(cx.listener(|this, _: &FocusUrl, window, cx| {
                 if let Some(key) = this.tab().filter(|tab| tab.target.is_request()).map(|tab| tab.key("url")) {
@@ -1819,6 +1835,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(key("b"), ToggleSidebar, None),
         KeyBinding::new(key("j"), ToggleConsole, None),
         KeyBinding::new(key("o"), Import, None),
+        KeyBinding::new(key("r"), Reload, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
     ];
