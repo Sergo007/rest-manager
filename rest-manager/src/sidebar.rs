@@ -41,7 +41,8 @@ fn renumber(item: &mut Item, next: &mut u64) {
 
 impl Workspace {
     /// Makes the rows the tree shows: the open collections and folders, or with a filter typed
-    /// everything that matches it and what holds it.
+    /// everything that matches it and what holds it. With the filter set to the collections'
+    /// names, it only picks the collections, which stay open or closed as they were.
     pub fn rebuild_tree(&mut self) {
         fn walk(items: &[Item], coll: u64, depth: usize, filter: &str, expanded: &std::collections::HashSet<u64>, out: &mut Vec<TreeRow>) -> bool {
             let mut any = false;
@@ -88,11 +89,31 @@ impl Workspace {
             any
         }
         let filter = self.text("tree-filter").to_lowercase();
+        let only_collections = self.settings.filter_collections;
         let mut rows = Vec::new();
         for c in &self.collections {
+            let named = c.data.info.name.to_lowercase().contains(&filter);
+            if only_collections {
+                if !named {
+                    continue;
+                }
+                let open = self.expanded.contains(&c.id);
+                rows.push(TreeRow {
+                    depth: 0,
+                    coll: c.id,
+                    uid: 0,
+                    kind: Kind::Collection,
+                    name: c.data.info.name.clone().into(),
+                    method: "".into(),
+                    open,
+                });
+                if open {
+                    walk(&c.data.item, c.id, 1, "", &self.expanded, &mut rows);
+                }
+                continue;
+            }
             let open = !filter.is_empty() || self.expanded.contains(&c.id);
             let at = rows.len();
-            let named = c.data.info.name.to_lowercase().contains(&filter);
             rows.push(TreeRow {
                 depth: 0,
                 coll: c.id,
@@ -729,11 +750,12 @@ fn collections(this: &mut Workspace, width: f32, window: &mut Window, cx: &mut C
     if this.tree_stale {
         this.rebuild_tree();
     }
+    let only_collections = this.settings.filter_collections;
     let filter = this.input(
         "tree-filter",
-        "Filter by name or address",
+        if only_collections { "Filter by collection name" } else { "Filter by name or address" },
         Input {
-            width: Some(width - 20. - 80.),
+            width: Some(width - 20. - 106.),
             icon: Some("search"),
             on_edit: Some(run(|this, _, _| this.tree_stale = true)),
             ..Default::default()
@@ -749,6 +771,26 @@ fn collections(this: &mut Workspace, width: f32, window: &mut Window, cx: &mut C
         .px(px(10.))
         .py(px(8.))
         .child(filter)
+        .child(
+            ui::icon_button(
+                "filter-scope",
+                "box",
+                if only_collections {
+                    "Filtering by collection name only. Click to filter by the names and addresses of everything"
+                } else {
+                    "Filtering by the names and addresses of everything. Click to filter by collection name only"
+                },
+                if only_collections { Tone::Accent } else { Tone::Neutral },
+                &t,
+            )
+            .when(only_collections, |d| d.bg(t.element_selected))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings.filter_collections = !this.settings.filter_collections;
+                this.settings.save();
+                this.tree_stale = true;
+                cx.notify();
+            })),
+        )
         .child(
             ui::icon_button("reload", "refresh", "Reload from disk: what another program wrote to the files", Tone::Neutral, &t)
                 .on_click(cx.listener(|this, _, window, cx| this.reload(true, window, cx))),

@@ -281,6 +281,8 @@ pub struct Settings {
     pub views: Vec<SavedView>,
     /// The collections whose trees are open, by file.
     pub expanded: Vec<String>,
+    /// The tree's filter looks at the names of the collections alone, not at what is in them.
+    pub filter_collections: bool,
     pub verify_tls: bool,
     pub follow_redirects: bool,
     /// Seconds a request may take; 0 for no limit.
@@ -302,6 +304,7 @@ impl Default for Settings {
             active: 0,
             views: Vec::new(),
             expanded: Vec::new(),
+            filter_collections: true,
             verify_tls: true,
             follow_redirects: true,
             timeout: 0,
