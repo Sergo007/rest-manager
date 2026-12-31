@@ -83,12 +83,12 @@ jobs:
             asset: rest-manager-linux-x86_64.tar.gz
             binary: rest-manager
           - name: macos
-            os: macos-15
+            os: macos-14
             asset: rest-manager-macos-arm64.zip
             binary: rest-manager
             mac_arch: arm64
           - name: macos-x64
-            os: macos-15
+            os: macos-14
             target: x86_64-apple-darwin
             asset: rest-manager-macos-x64.zip
             binary: rest-manager
