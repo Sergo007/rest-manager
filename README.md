@@ -35,6 +35,22 @@ REST Manager is written in Rust on [GPUI](https://www.gpui.rs), the same UI fram
 - **Cookies and client certificates:** a cookie jar you can see and edit, and mutual TLS by request, folder, collection or host. See [cookies and certificates](docs/cookies-and-certificates.md).
 - **Fast to drive:** ⌘K finds any request of any collection or runs a command, and a console shows every request that went out, those of scripts too.
 
+<h2 align="center">Download it</h2>
+
+The [latest release](https://github.com/Sergo007/rest-manager/releases/latest) has a build for macOS (Apple Silicon and Intel), Linux and Windows. Download the archive for your system and extract it.
+
+**On macOS the first start is blocked.** The app is not notarized by Apple, so macOS says *"REST Manager" can't be opened because Apple cannot check it for malicious software*. Move `REST Manager.app` to Applications, then do one of these, once:
+
+- In Terminal, run:
+
+  ```bash
+  xattr -dr com.apple.quarantine "/Applications/REST Manager.app"
+  ```
+
+- Or close the warning, open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to REST Manager.
+
+After that the app opens like any other.
+
 <h2 align="center">What you need</h2>
 
 - **Rust 1.100 or later**, to build from source. The toolchain file in the repository selects it for you if you use `rustup`.
